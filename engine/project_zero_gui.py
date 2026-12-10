@@ -34,10 +34,10 @@ class ProjectZero(QMainWindow):
 
         # Chess board
         board_layout = QGridLayout()
-board_layout.setSpacing(0)
-board_layout.setHorizontalSpacing(0)
-board_layout.setVerticalSpacing(0)
-board_layout.setContentsMargins(0, 0, 0, 0)
+        board_layout.setSpacing(0)
+        board_layout.setHorizontalSpacing(0)
+        board_layout.setVerticalSpacing(0)
+        board_layout.setContentsMargins(0, 0, 0, 0)
 
         light = "#F0D9B5"
         dark = "#779556"
