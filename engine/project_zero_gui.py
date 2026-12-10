@@ -18,25 +18,8 @@ from PySide6.QtWidgets import (
     QListWidget,
 )
 
-
-
-def create_piece_icon(symbol):
-    piece = chess.Piece.from_symbol(symbol)
-    svg = chess.svg.piece(piece, size=100)
-
-    renderer = QSvgRenderer(
-        QByteArray(svg.encode("utf-8"))
-    )
-
-    pixmap = QPixmap(100, 100)
-    pixmap.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(pixmap)
-    renderer.render(painter)
-    painter.end()
-
-    return QIcon(pixmap)
-
+# Import the existing Project Zero AI engine.
+from project_zero import choose_ai_move, save_game
 
 
 class ProjectZero(QMainWindow):
@@ -50,14 +33,33 @@ class ProjectZero(QMainWindow):
         self.board = chess.Board()
         self.squares = {}
         self.selected_square = None
+        self.game_saved = False
 
         self.piece_icons = {
-            symbol: create_piece_icon(symbol)
+            symbol: self.create_piece_icon(symbol)
             for symbol in "PNBRQKpnbrqk"
         }
 
         self.create_interface()
         self.update_board()
+
+    def create_piece_icon(self, symbol):
+
+        piece = chess.Piece.from_symbol(symbol)
+        svg = chess.svg.piece(piece, size=100)
+
+        renderer = QSvgRenderer(
+            QByteArray(svg.encode("utf-8"))
+        )
+
+        pixmap = QPixmap(100, 100)
+        pixmap.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+
+        return QIcon(pixmap)
 
     def create_interface(self):
 
@@ -68,6 +70,7 @@ class ProjectZero(QMainWindow):
         main_layout.setContentsMargins(15, 15, 15, 15)
         main_layout.setSpacing(15)
 
+        # Chessboard
         board_widget = QWidget()
         board_widget.setFixedSize(576, 576)
 
@@ -87,11 +90,15 @@ class ProjectZero(QMainWindow):
                     self.square_clicked(r, c)
                 )
 
-                board_layout.addWidget(square_button, row, col)
+                board_layout.addWidget(
+                    square_button, row, col
+                )
+
                 self.squares[(row, col)] = square_button
 
         main_layout.addWidget(board_widget)
 
+        # Side panel
         side_panel = QVBoxLayout()
         side_panel.setSpacing(12)
 
@@ -103,10 +110,14 @@ class ProjectZero(QMainWindow):
         """)
 
         tagline = QLabel("From Zero. Beyond Limits.")
-        tagline.setStyleSheet("color: #aaaaaa; font-size: 13px;")
+        tagline.setStyleSheet(
+            "color: #aaaaaa; font-size: 13px;"
+        )
 
         self.status = QLabel("Your move — White")
-        self.status.setStyleSheet("color: white; font-size: 16px;")
+        self.status.setStyleSheet(
+            "color: white; font-size: 16px;"
+        )
 
         history_title = QLabel("MOVE HISTORY")
         history_title.setStyleSheet("""
@@ -158,16 +169,26 @@ class ProjectZero(QMainWindow):
         side_panel.addStretch()
 
         main_layout.addLayout(side_panel, 1)
-        central.setStyleSheet("background-color: #181818;")
+
+        central.setStyleSheet(
+            "background-color: #181818;"
+        )
 
     def square_clicked(self, row, col):
+
+        # The human always plays White.
+        if self.board.turn != chess.WHITE:
+            return
+
+        if self.board.is_game_over():
+            return
 
         square = chess.square(col, 7 - row)
         piece = self.board.piece_at(square)
 
         if self.selected_square is None:
 
-            if piece and piece.color == self.board.turn:
+            if piece and piece.color == chess.WHITE:
                 self.selected_square = square
 
             self.update_board()
@@ -178,10 +199,16 @@ class ProjectZero(QMainWindow):
             self.update_board()
             return
 
-        move = chess.Move(self.selected_square, square)
+        move = chess.Move(
+            self.selected_square,
+            square
+        )
 
-        selected_piece = self.board.piece_at(self.selected_square)
+        selected_piece = self.board.piece_at(
+            self.selected_square
+        )
 
+        # Automatically promote pawns to queens.
         if (
             selected_piece
             and selected_piece.piece_type == chess.PAWN
@@ -194,37 +221,83 @@ class ProjectZero(QMainWindow):
             san_move = self.board.san(move)
             move_number = self.board.fullmove_number
 
-            if self.board.turn == chess.WHITE:
-                notation = f"{move_number}. {san_move}"
-            else:
-                notation = f"{move_number}... {san_move}"
-
             self.board.push(move)
-            self.history.addItem(notation)
+
+            self.history.addItem(
+                f"{move_number}. {san_move}"
+            )
+
             self.selected_square = None
+            self.update_board()
 
             if self.board.is_game_over():
-                self.status.setText("Game finished")
-            else:
-                self.status.setText(
-                    "Your move — "
-                    + ("White" if self.board.turn else "Black")
-                )
+                self.finish_game()
+                return
+
+            self.play_ai_turn()
 
         else:
 
-            if piece and piece.color == self.board.turn:
+            if piece and piece.color == chess.WHITE:
                 self.selected_square = square
             else:
                 self.selected_square = None
 
+            self.update_board()
+
+    def play_ai_turn(self):
+
+        self.status.setText(
+            "Project Zero is thinking..."
+        )
+
+        # Allow the thinking message to appear.
+        QApplication.processEvents()
+
+        # Ask the existing engine to calculate its move.
+        ai_move = choose_ai_move(self.board)
+
+        if ai_move is None:
+            self.finish_game()
+            return
+
+        move_number = self.board.fullmove_number
+        san_move = self.board.san(ai_move)
+
+        self.board.push(ai_move)
+
+        self.history.addItem(
+            f"{move_number}... {san_move}"
+        )
+
         self.update_board()
+
+        if self.board.is_game_over():
+            self.finish_game()
+        else:
+            self.status.setText("Your move — White")
+
+    def finish_game(self):
+
+        result = self.board.result()
+
+        self.status.setText(
+            f"Game over — {result}"
+        )
+
+        self.selected_square = None
+        self.update_board()
+
+        if not self.game_saved:
+            save_game(self.board, result)
+            self.game_saved = True
 
     def update_board(self):
 
         legal_targets = set()
 
         if self.selected_square is not None:
+
             legal_targets = {
                 move.to_square
                 for move in self.board.legal_moves
@@ -236,27 +309,39 @@ class ProjectZero(QMainWindow):
 
                 square = chess.square(col, 7 - row)
                 piece = self.board.piece_at(square)
+
                 button = self.squares[(row, col)]
 
                 light = "#F0D9B5"
                 dark = "#779556"
 
-                color = light if (row + col) % 2 == 0 else dark
+                color = (
+                    light
+                    if (row + col) % 2 == 0
+                    else dark
+                )
 
                 if square == self.selected_square:
                     color = "#F6F669"
 
                 if piece:
-                    button.setIcon(self.piece_icons[piece.symbol()])
+                    button.setIcon(
+                        self.piece_icons[piece.symbol()]
+                    )
                     button.setText("")
+
                 elif square in legal_targets:
                     button.setIcon(QIcon())
                     button.setText("•")
+
                 else:
                     button.setIcon(QIcon())
                     button.setText("")
 
-                if square in legal_targets and piece is not None:
+                if (
+                    square in legal_targets
+                    and piece is not None
+                ):
                     border = "5px solid #245b32"
                 else:
                     border = "none"
@@ -277,25 +362,44 @@ class ProjectZero(QMainWindow):
         self.board.reset()
         self.selected_square = None
         self.history.clear()
+        self.game_saved = False
+
         self.status.setText("Your move — White")
+
         self.update_board()
 
     def undo_move(self):
 
-        if self.board.move_stack:
+        if not self.board.move_stack:
+            return
 
+        # If the AI has replied, undo both moves.
+        if self.board.turn == chess.WHITE:
             self.board.pop()
-            self.selected_square = None
+
+            if self.board.move_stack:
+                self.board.pop()
 
             if self.history.count() > 0:
-                self.history.takeItem(self.history.count() - 1)
+                self.history.takeItem(
+                    self.history.count() - 1
+                )
 
-            self.status.setText(
-                "Your move — "
-                + ("White" if self.board.turn else "Black")
+        else:
+            # If the human just made the final move,
+            # undo only that move.
+            self.board.pop()
+
+        if self.history.count() > 0:
+            self.history.takeItem(
+                self.history.count() - 1
             )
 
-            self.update_board()
+        self.selected_square = None
+        self.game_saved = False
+
+        self.status.setText("Your move — White")
+        self.update_board()
 
 
 if __name__ == "__main__":
