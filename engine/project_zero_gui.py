@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QListWidget,
     QGridLayout,
+    QSizePolicy,
 )
 from PySide6.QtCore import Qt
 
@@ -33,7 +34,10 @@ class ProjectZero(QMainWindow):
 
         # Chess board
         board_layout = QGridLayout()
-        board_layout.setSpacing(0)
+board_layout.setSpacing(0)
+board_layout.setHorizontalSpacing(0)
+board_layout.setVerticalSpacing(0)
+board_layout.setContentsMargins(0, 0, 0, 0)
 
         light = "#F0D9B5"
         dark = "#779556"
@@ -41,7 +45,11 @@ class ProjectZero(QMainWindow):
         for row in range(8):
             for col in range(8):
                 square = QPushButton()
-                square.setMinimumSize(65, 65)
+                square.setFixedSize(75, 75)
+square.setSizePolicy(
+    QSizePolicy.Fixed,
+    QSizePolicy.Fixed
+)
 
                 color = light if (row + col) % 2 == 0 else dark
 
