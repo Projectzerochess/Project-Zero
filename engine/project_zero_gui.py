@@ -46,10 +46,16 @@ class ProjectZero(QMainWindow):
                 color = light if (row + col) % 2 == 0 else dark
 
                 square.setStyleSheet(
-                    f"background-color: {color};"
-                    "border: none;"
-                    "font-size: 38px;"
-                )
+    f"""
+    QPushButton {{
+        background-color: {color};
+        border: 0px;
+        padding: 0px;
+        margin: 0px;
+        font-size: 48px;
+    }}
+    """
+)
 
                 square.clicked.connect(
                     lambda checked=False, r=row, c=col:
