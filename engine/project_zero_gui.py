@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QListWidget,
 )
-from PySide6.QtCore import Qt
 
 
 class ProjectZero(QMainWindow):
@@ -54,8 +53,6 @@ class ProjectZero(QMainWindow):
         board_layout = QGridLayout(board_widget)
         board_layout.setContentsMargins(0, 0, 0, 0)
         board_layout.setSpacing(0)
-        board_layout.setHorizontalSpacing(0)
-        board_layout.setVerticalSpacing(0)
 
         light = "#F0D9B5"
         dark = "#779556"
@@ -168,14 +165,23 @@ class ProjectZero(QMainWindow):
             if piece and piece.color == self.board.turn:
                 self.selected_square = square
 
+            self.update_board()
+            return
+
+        # Clicking the selected piece deselects it.
+        if square == self.selected_square:
+            self.selected_square = None
+            self.update_board()
             return
 
         move = chess.Move(self.selected_square, square)
 
-        # Automatically promote pawns to queens for now.
+        # Automatically promote pawns to queens.
+        selected_piece = self.board.piece_at(self.selected_square)
+
         if (
-            self.board.piece_at(self.selected_square).piece_type
-            == chess.PAWN
+            selected_piece
+            and selected_piece.piece_type == chess.PAWN
             and chess.square_rank(square) in (0, 7)
         ):
             move.promotion = chess.QUEEN
@@ -193,26 +199,37 @@ class ProjectZero(QMainWindow):
             self.board.push(move)
             self.history.addItem(notation)
 
+            self.selected_square = None
+
             if self.board.is_game_over():
                 self.status.setText("Game finished")
             else:
                 self.status.setText(
-                    "Your move — " +
-                    ("White" if self.board.turn else "Black")
+                    "Your move — "
+                    + ("White" if self.board.turn else "Black")
                 )
 
-            self.selected_square = None
-            self.update_board()
-            return
-
-        if piece and piece.color == self.board.turn:
-            self.selected_square = square
         else:
-            self.selected_square = None
+
+            # Allow selecting another piece of the same color.
+            if piece and piece.color == self.board.turn:
+                self.selected_square = square
+            else:
+                self.selected_square = None
 
         self.update_board()
 
     def update_board(self):
+
+        legal_targets = set()
+
+        if self.selected_square is not None:
+
+            legal_targets = {
+                move.to_square
+                for move in self.board.legal_moves
+                if move.from_square == self.selected_square
+            }
 
         for row in range(8):
             for col in range(8):
@@ -222,13 +239,6 @@ class ProjectZero(QMainWindow):
 
                 button = self.squares[(row, col)]
 
-                if piece:
-                    button.setText(
-                        self.piece_symbols[piece.symbol()]
-                    )
-                else:
-                    button.setText("")
-
                 light = "#F0D9B5"
                 dark = "#779556"
 
@@ -237,10 +247,28 @@ class ProjectZero(QMainWindow):
                 if square == self.selected_square:
                     color = "#F6F669"
 
+                # Display chess pieces.
+                if piece:
+                    symbol = self.piece_symbols[piece.symbol()]
+                else:
+                    symbol = ""
+
+                # Show legal move dots.
+                if square in legal_targets and piece is None:
+                    symbol = "•"
+
+                button.setText(symbol)
+
+                # Show a ring around legal captures.
+                if square in legal_targets and piece is not None:
+                    border = "5px solid #245b32"
+                else:
+                    border = "none"
+
                 button.setStyleSheet(f"""
                     QPushButton {{
                         background-color: {color};
-                        border: none;
+                        border: {border};
                         padding: 0px;
                         margin: 0px;
                         font-size: 48px;
@@ -258,15 +286,18 @@ class ProjectZero(QMainWindow):
     def undo_move(self):
 
         if self.board.move_stack:
+
             self.board.pop()
             self.selected_square = None
 
             if self.history.count() > 0:
-                self.history.takeItem(self.history.count() - 1)
+                self.history.takeItem(
+                    self.history.count() - 1
+                )
 
             self.status.setText(
-                "Your move — " +
-                ("White" if self.board.turn else "Black")
+                "Your move — "
+                + ("White" if self.board.turn else "Black")
             )
 
             self.update_board()
