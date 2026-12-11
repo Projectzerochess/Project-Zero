@@ -1,9 +1,17 @@
 
 """
 Project Zero - Chess AI
-Version: 0.4
+Version: 0.5
 
-Improved draw recognition and search, with PGN support for Engine Battle.
+Neural network integration with:
+- Minimax search
+- Alpha-beta pruning
+- Iterative deepening
+- Timed search and cancellation
+- Neural network position evaluation
+- Neural policy move ordering
+- Automatic fallback to the original engine
+- PGN saving for human games and Stockfish battles
 """
 
 from pathlib import Path
@@ -18,6 +26,10 @@ except ImportError:
     raise SystemExit
 
 
+# --------------------------------------------------
+# SETTINGS
+# --------------------------------------------------
+
 PIECE_VALUES = {
     chess.PAWN: 100,
     chess.KNIGHT: 320,
@@ -30,30 +42,155 @@ PIECE_VALUES = {
 SEARCH_DEPTH = 2
 MATE_SCORE = 100000
 
+# How much influence the neural network has on evaluation.
+# 0.0 = traditional evaluation only.
+# 1.0 = neural evaluation only.
+NEURAL_EVALUATION_WEIGHT = 0.25
 
-def evaluate_board(board):
-    """Positive scores favour White; negative scores favour Black."""
-    outcome = board.outcome(claim_draw=True)
-    if outcome is not None:
-        if outcome.winner is None:
-            return 0
-        return MATE_SCORE if outcome.winner == chess.WHITE else -MATE_SCORE
+_neural_engine = None
+_neural_engine_attempted = False
 
+
+# --------------------------------------------------
+# NEURAL NETWORK CONNECTION
+# --------------------------------------------------
+
+def get_neural_engine():
+    """Load the approved neural engine once, when available."""
+    global _neural_engine
+    global _neural_engine_attempted
+
+    if _neural_engine_attempted:
+        return _neural_engine
+
+    _neural_engine_attempted = True
+
+    try:
+        from neural_engine import NeuralEngine
+
+        engine = NeuralEngine()
+
+        if engine.loaded:
+            _neural_engine = engine
+            print("Project Zero: Neural evaluation enabled.")
+        else:
+            print(
+                "Project Zero: Using traditional evaluation."
+            )
+
+    except Exception as error:
+        _neural_engine = None
+        print(
+            "Project Zero: Neural engine unavailable: "
+            f"{error}"
+        )
+
+    return _neural_engine
+
+
+def reload_neural_engine():
+    """Try loading the currently approved model again."""
+    global _neural_engine
+    global _neural_engine_attempted
+
+    _neural_engine = None
+    _neural_engine_attempted = False
+
+    return get_neural_engine()
+
+
+# --------------------------------------------------
+# TRADITIONAL POSITION EVALUATION
+# --------------------------------------------------
+
+def evaluate_material(board):
+    """Evaluate material and centre control from White's perspective."""
     score = 0
-    for piece_type, value in PIECE_VALUES.items():
-        score += len(board.pieces(piece_type, chess.WHITE)) * value
-        score -= len(board.pieces(piece_type, chess.BLACK)) * value
 
-    centre_squares = [chess.D4, chess.E4, chess.D5, chess.E5]
+    for piece_type, value in PIECE_VALUES.items():
+        score += (
+            len(board.pieces(piece_type, chess.WHITE)) * value
+        )
+        score -= (
+            len(board.pieces(piece_type, chess.BLACK)) * value
+        )
+
+    centre_squares = [
+        chess.D4,
+        chess.E4,
+        chess.D5,
+        chess.E5
+    ]
+
     for square in centre_squares:
         piece = board.piece_at(square)
+
         if piece:
-            score += 15 if piece.color == chess.WHITE else -15
+            score += (
+                15 if piece.color == chess.WHITE else -15
+            )
+
     return score
 
 
+def evaluate_board(board, use_neural=True):
+    """
+    Evaluate a position from White's perspective.
+
+    Terminal positions always use the chess rules.
+    Non-terminal positions can combine material evaluation
+    with the neural network's value prediction.
+    """
+
+    outcome = board.outcome(claim_draw=True)
+
+    if outcome is not None:
+        if outcome.winner is None:
+            return 0
+
+        return (
+            MATE_SCORE
+            if outcome.winner == chess.WHITE
+            else -MATE_SCORE
+        )
+
+    material_score = evaluate_material(board)
+
+    if not use_neural:
+        return material_score
+
+    neural_engine = get_neural_engine()
+
+    if neural_engine is None:
+        return material_score
+
+    try:
+        neural_value = neural_engine.evaluate_position(board)
+
+        if neural_value is None:
+            return material_score
+
+        # The neural network value is from White's perspective.
+        neural_score = float(neural_value) * 400
+
+        weight = NEURAL_EVALUATION_WEIGHT
+
+        return (
+            material_score * (1.0 - weight)
+            + neural_score * weight
+        )
+
+    except Exception:
+        # Never let a neural network error stop the chess engine.
+        return material_score
+
+
+# --------------------------------------------------
+# MOVE ORDERING
+# --------------------------------------------------
+
 def ordered_moves(board):
-    """Try forcing moves first."""
+    """Try promotions, captures and checks first."""
     moves = list(board.legal_moves)
 
     def move_priority(move):
@@ -64,70 +201,173 @@ def ordered_moves(board):
         )
 
     moves.sort(key=move_priority, reverse=True)
+
     return moves
 
+
+def neural_ordered_moves(board, moves):
+    """
+    Use neural policy predictions to order legal moves.
+
+    This changes search order, not move legality.
+    """
+    neural_engine = get_neural_engine()
+
+    if neural_engine is None:
+        return moves
+
+    try:
+        from training.encoding import move_to_index
+
+        policy, value = neural_engine.predict(board)
+
+        if policy is None:
+            return moves
+
+        # Preserve the traditional ordering as a tie-breaker.
+        scores = {}
+
+        for move in moves:
+            index = move_to_index(move)
+            scores[move] = float(policy[index].item())
+
+        return sorted(
+            moves,
+            key=lambda move: scores[move],
+            reverse=True
+        )
+
+    except Exception:
+        return moves
+
+
+# --------------------------------------------------
+# MINIMAX SEARCH
+# --------------------------------------------------
 
 def minimax(board, depth, alpha, beta):
     """Minimax search with alpha-beta pruning."""
     if board.is_game_over(claim_draw=True) or depth <= 0:
         return evaluate_board(board)
 
+    moves = ordered_moves(board)
+
     if board.turn == chess.WHITE:
         best_score = -float("inf")
-        for move in ordered_moves(board):
+
+        for move in moves:
             board.push(move)
-            score = minimax(board, depth - 1, alpha, beta)
-            board.pop()
+
+            try:
+                score = minimax(
+                    board,
+                    depth - 1,
+                    alpha,
+                    beta
+                )
+            finally:
+                board.pop()
+
             best_score = max(best_score, score)
             alpha = max(alpha, best_score)
+
             if beta <= alpha:
                 break
+
         return best_score
 
     best_score = float("inf")
-    for move in ordered_moves(board):
+
+    for move in moves:
         board.push(move)
-        score = minimax(board, depth - 1, alpha, beta)
-        board.pop()
+
+        try:
+            score = minimax(
+                board,
+                depth - 1,
+                alpha,
+                beta
+            )
+        finally:
+            board.pop()
+
         best_score = min(best_score, score)
         beta = min(beta, best_score)
+
         if beta <= alpha:
             break
+
     return best_score
 
 
+# --------------------------------------------------
+# CHOOSE AI MOVE
+# --------------------------------------------------
+
 def choose_ai_move(board, depth=SEARCH_DEPTH):
-    """Choose the best legal move for the side to move."""
+    """Choose the best legal move using neural-guided minimax."""
     if board.is_game_over(claim_draw=True):
         return None
 
+    legal_moves = list(board.legal_moves)
+
+    if not legal_moves:
+        return None
+
+    # Neural policy helps choose which moves to search first.
+    legal_moves = neural_ordered_moves(
+        board,
+        legal_moves
+    )
+
     best_move = None
+
     if board.turn == chess.WHITE:
         best_score = -float("inf")
-        for move in ordered_moves(board):
+
+        for move in legal_moves:
             board.push(move)
-            score = minimax(
-                board, depth - 1,
-                -float("inf"), float("inf")
-            )
-            board.pop()
+
+            try:
+                score = minimax(
+                    board,
+                    depth - 1,
+                    -float("inf"),
+                    float("inf")
+                )
+            finally:
+                board.pop()
+
             if score > best_score:
                 best_score = score
                 best_move = move
+
     else:
         best_score = float("inf")
-        for move in ordered_moves(board):
+
+        for move in legal_moves:
             board.push(move)
-            score = minimax(
-                board, depth - 1,
-                -float("inf"), float("inf")
-            )
-            board.pop()
+
+            try:
+                score = minimax(
+                    board,
+                    depth - 1,
+                    -float("inf"),
+                    float("inf")
+                )
+            finally:
+                board.pop()
+
             if score < best_score:
                 best_score = score
                 best_move = move
+
     return best_move
 
+
+# --------------------------------------------------
+# TIMED SEARCH
+# --------------------------------------------------
 
 class SearchTimeout(Exception):
     """Raised when a timed search reaches its deadline or is cancelled."""
@@ -136,114 +376,184 @@ class SearchTimeout(Exception):
 def _check_search_time(deadline, stop_event=None):
     if stop_event is not None and stop_event.is_set():
         raise SearchTimeout
+
     if time.monotonic() >= deadline:
         raise SearchTimeout
 
 
-def _minimax_timed(board, depth, alpha, beta, deadline, stop_event=None):
-    """Minimax search that checks its time budget throughout the tree."""
+def _minimax_timed(
+    board,
+    depth,
+    alpha,
+    beta,
+    deadline,
+    stop_event=None
+):
+    """Minimax search with time and cancellation checks."""
+
     _check_search_time(deadline, stop_event)
 
     if board.is_game_over(claim_draw=True) or depth <= 0:
         return evaluate_board(board)
 
+    moves = ordered_moves(board)
+
     if board.turn == chess.WHITE:
         best_score = -float("inf")
-        for move in ordered_moves(board):
+
+        for move in moves:
             _check_search_time(deadline, stop_event)
+
             board.push(move)
+
             try:
                 score = _minimax_timed(
-                    board, depth - 1, alpha, beta, deadline, stop_event
+                    board,
+                    depth - 1,
+                    alpha,
+                    beta,
+                    deadline,
+                    stop_event
                 )
             finally:
                 board.pop()
+
             best_score = max(best_score, score)
             alpha = max(alpha, best_score)
+
             if beta <= alpha:
                 break
+
         return best_score
 
     best_score = float("inf")
-    for move in ordered_moves(board):
+
+    for move in moves:
         _check_search_time(deadline, stop_event)
+
         board.push(move)
+
         try:
             score = _minimax_timed(
-                board, depth - 1, alpha, beta, deadline, stop_event
+                board,
+                depth - 1,
+                alpha,
+                beta,
+                deadline,
+                stop_event
             )
         finally:
             board.pop()
+
         best_score = min(best_score, score)
         beta = min(beta, best_score)
+
         if beta <= alpha:
             break
+
     return best_score
 
 
 def choose_ai_move_time(board, time_limit, stop_event=None):
-    """Choose a move using iterative deepening within a time budget.
-
-    The last fully completed search depth is used. If the budget is too short
-    to finish depth one, the first legal move is returned as a safe fallback.
     """
+    Choose a move using iterative deepening.
+
+    Uses the last fully completed search depth.
+    A legal fallback move is always available.
+    """
+
     if board.is_game_over(claim_draw=True):
         return None
 
-    legal_moves = ordered_moves(board)
+    legal_moves = list(board.legal_moves)
+
     if not legal_moves:
         return None
 
+    # Use the neural network to improve initial move ordering.
+    legal_moves = neural_ordered_moves(
+        board,
+        legal_moves
+    )
+
     best_move = legal_moves[0]
-    deadline = time.monotonic() + max(0.01, float(time_limit))
+
+    deadline = (
+        time.monotonic()
+        + max(0.01, float(time_limit))
+    )
+
     depth = 1
 
     try:
         while depth <= 64:
+
             _check_search_time(deadline, stop_event)
+
             iteration_best_move = None
 
             if board.turn == chess.WHITE:
                 best_score = -float("inf")
+
                 for move in legal_moves:
                     _check_search_time(deadline, stop_event)
+
                     board.push(move)
+
                     try:
                         score = _minimax_timed(
-                            board, depth - 1,
-                            -float("inf"), float("inf"),
-                            deadline, stop_event
+                            board,
+                            depth - 1,
+                            -float("inf"),
+                            float("inf"),
+                            deadline,
+                            stop_event
                         )
                     finally:
                         board.pop()
+
                     if score > best_score:
                         best_score = score
                         iteration_best_move = move
+
             else:
                 best_score = float("inf")
+
                 for move in legal_moves:
                     _check_search_time(deadline, stop_event)
+
                     board.push(move)
+
                     try:
                         score = _minimax_timed(
-                            board, depth - 1,
-                            -float("inf"), float("inf"),
-                            deadline, stop_event
+                            board,
+                            depth - 1,
+                            -float("inf"),
+                            float("inf"),
+                            deadline,
+                            stop_event
                         )
                     finally:
                         board.pop()
+
                     if score < best_score:
                         best_score = score
                         iteration_best_move = move
 
             if iteration_best_move is not None:
                 best_move = iteration_best_move
+
             depth += 1
+
     except SearchTimeout:
         pass
 
     return best_move
 
+
+# --------------------------------------------------
+# BOARD DISPLAY
+# --------------------------------------------------
 
 def print_board(board):
     print()
@@ -252,9 +562,13 @@ def print_board(board):
     print("You are White. Project Zero is Black.")
 
 
+# --------------------------------------------------
+# SAVE HUMAN GAME
+# --------------------------------------------------
 
 def save_game(board, result):
     """Save a Human vs Project Zero game."""
+
     games_folder = Path("games") / "human"
     games_folder.mkdir(parents=True, exist_ok=True)
 
@@ -268,21 +582,34 @@ def save_game(board, result):
     game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
 
     node = game
+
     for move in board.move_stack:
         node = node.add_variation(move)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
     filename = games_folder / f"human_{stamp}.pgn"
 
     with filename.open("w", encoding="utf-8") as file:
         print(game, file=file, end="\n\n")
 
     print(f"Game saved to: {filename}")
+
     return filename
 
 
-def save_battle_game(board, result, project_zero_color, termination="Normal"):
+# --------------------------------------------------
+# SAVE STOCKFISH BATTLE GAME
+# --------------------------------------------------
+
+def save_battle_game(
+    board,
+    result,
+    project_zero_color,
+    termination="Normal"
+):
     """Save one completed Project Zero vs Stockfish game."""
+
     games_folder = Path("games") / "stockfish"
     games_folder.mkdir(parents=True, exist_ok=True)
 
@@ -292,11 +619,15 @@ def save_battle_game(board, result, project_zero_color, termination="Normal"):
     game.headers["Event"] = "Project Zero vs Stockfish"
 
     game.headers["White"] = (
-        "Project Zero" if project_zero_color == chess.WHITE else "Stockfish"
+        "Project Zero"
+        if project_zero_color == chess.WHITE
+        else "Stockfish"
     )
 
     game.headers["Black"] = (
-        "Stockfish" if project_zero_color == chess.WHITE else "Project Zero"
+        "Stockfish"
+        if project_zero_color == chess.WHITE
+        else "Project Zero"
     )
 
     game.headers["Result"] = result
@@ -304,33 +635,50 @@ def save_battle_game(board, result, project_zero_color, termination="Normal"):
     game.headers["Termination"] = termination
 
     node = game
+
     for move in board.move_stack:
         node = node.add_variation(move)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
     filename = games_folder / f"battle_{stamp}.pgn"
 
     with filename.open("w", encoding="utf-8") as file:
         print(game, file=file, end="\n\n")
 
     print(f"Battle saved to: {filename}")
+
     return filename
 
+
+# --------------------------------------------------
+# TERMINAL GAME
+# --------------------------------------------------
+
 def play_game():
+
     board = chess.Board()
+
     print("\n=== PROJECT ZERO ===")
-    print("Improved chess prototype")
+    print("Neural-guided chess engine")
     print("Enter moves in UCI format, e.g. e2e4.")
     print("Type 'help' for examples or 'quit' to stop.\n")
 
+    # Try loading the approved model before the game.
+    get_neural_engine()
+
     while not board.is_game_over(claim_draw=True):
+
         print_board(board)
 
         if board.turn == chess.WHITE:
+
             move_text = input("Your move: ").strip().lower()
 
             if move_text in ("quit", "exit"):
-                print("Game ended. This unfinished game was not saved.")
+                print(
+                    "Game ended. This unfinished game was not saved."
+                )
                 return
 
             if move_text == "help":
@@ -351,34 +699,50 @@ def play_game():
             board.push(move)
 
         else:
+
             print("Project Zero is thinking...")
+
             move = choose_ai_move(board)
 
             if move is None:
                 break
 
             print(
-                f"Project Zero plays: {board.san(move)} ({move.uci()})"
+                f"Project Zero plays: "
+                f"{board.san(move)} ({move.uci()})"
             )
+
             board.push(move)
 
     print_board(board)
 
     outcome = board.outcome(claim_draw=True)
-    result = outcome.result() if outcome else board.result()
+
+    result = (
+        outcome.result()
+        if outcome
+        else board.result()
+    )
 
     print(f"Game over! Result: {result}")
 
     if outcome:
         print(
-            f"Reason: {outcome.termination.name.replace('_', ' ').lower()}"
+            "Reason: "
+            f"{outcome.termination.name.replace('_', ' ').lower()}"
         )
 
     save_game(board, result)
 
 
+# --------------------------------------------------
+# START
+# --------------------------------------------------
+
 if __name__ == "__main__":
+
     try:
         play_game()
+
     except (KeyboardInterrupt, EOFError):
         print("\nProject Zero stopped.")
