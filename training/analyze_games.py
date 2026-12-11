@@ -1,49 +1,51 @@
 
+
 """
 Project Zero - Game Analysis
-Version: 0.1
+Version: 0.2
 
-Analyses saved PGN games using Stockfish.
-
-Input:
-    games/stockfish/
-    games/human/
-
-Output:
-    training/analysis/
-
-Each analysed position contains:
-    - Board position (FEN)
-    - Stockfish's recommended move
-    - Stockfish's evaluation
-    - Game result
+Features:
+- Analyses human games
+- Analyses Stockfish battle games
+- Analyses imported games
+- Uses Stockfish to analyse each position
+- Records best moves and evaluations
+- Saves separate analysis files
 """
 
 import argparse
 import json
-import chess
-import chess.pgn
-import chess.engine
-
 from pathlib import Path
-from datetime import datetime, timezone
+
+import chess
+import chess.engine
+import chess.pgn
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# ---------------------------------------------------------
+# PATHS
+# ---------------------------------------------------------
+
+PROJECT_FOLDER = Path(__file__).resolve().parents[1]
 
 GAME_FOLDERS = [
-    PROJECT_ROOT / "games" / "stockfish",
-    PROJECT_ROOT / "games" / "human",
+    PROJECT_FOLDER / "games" / "human",
+    PROJECT_FOLDER / "games" / "stockfish",
+    PROJECT_FOLDER / "games" / "imported"
 ]
 
-OUTPUT_FOLDER = PROJECT_ROOT / "training" / "analysis"
+OUTPUT_FOLDER = PROJECT_FOLDER / "training" / "analysis"
 
-DEFAULT_STOCKFISH = "stockfish"
-DEFAULT_DEPTH = 12
 
+# ---------------------------------------------------------
+# EVALUATION
+# ---------------------------------------------------------
 
 def score_to_white_pawns(score):
-    """Convert a Stockfish score to White's perspective in pawns."""
+    """
+    Convert a Stockfish score to pawns from White's
+    perspective.
+    """
 
     if score.is_mate():
         mate = score.mate()
@@ -51,69 +53,31 @@ def score_to_white_pawns(score):
         if mate is None:
             return 0.0
 
-        if mate > 0:
-            return 100.0
-
-        if mate < 0:
-            return -100.0
+        return 100.0 if mate > 0 else -100.0
 
     return score.score() / 100.0
 
 
-def analyse_game(game, engine, depth):
-    """Analyse every position in a PGN game."""
+# ---------------------------------------------------------
+# ANALYSE ONE GAME
+# ---------------------------------------------------------
+
+def analyse_game(
+    engine,
+    game,
+    depth,
+    source,
+    game_number
+):
 
     board = game.board()
     positions = []
 
-    result = game.headers.get("Result", "*")
+    for move_number, move in enumerate(
+        game.mainline_moves(),
+        start=1
+    ):
 
-    while not board.is_game_over(claim_draw=True):
-
-        if not any(board.legal_moves):
-            break
-
-        fen = board.fen()
-
-        try:
-            info = engine.analyse(
-                board,
-                chess.engine.Limit(depth=depth)
-            )
-
-            score = info["score"].white()
-            evaluation = score_to_white_pawns(score)
-
-            best_move = info.get("pv", [None])[0]
-
-            if best_move is None:
-                break
-
-            positions.append({
-                "fen": fen,
-                "best_move": best_move.uci(),
-                "evaluation_white": evaluation,
-                "depth": depth,
-                "result": result,
-            })
-
-        except chess.engine.EngineError as error:
-            print("Stockfish analysis error:", error)
-            break
-
-        # Follow the actual game, not Stockfish's suggested move.
-        actual_move = next(
-            game.mainline_moves(),
-            None
-        ) if False else None
-
-        break
-
-    # Replay the game separately so every position is analysed.
-    positions = []
-    board = game.board()
-
-    for move in game.mainline_moves():
         if board.is_game_over(claim_draw=True):
             break
 
@@ -125,141 +89,198 @@ def analyse_game(game, engine, depth):
                 chess.engine.Limit(depth=depth)
             )
 
-            score = info["score"].white()
-            evaluation = score_to_white_pawns(score)
-            best_move = info.get("pv", [None])[0]
+            score = info["score"].pov(chess.WHITE)
 
-            if best_move is not None:
-                positions.append({
-                    "fen": fen,
-                    "best_move": best_move.uci(),
-                    "evaluation_white": evaluation,
-                    "depth": depth,
-                    "result": result,
-                })
+            evaluation = score_to_white_pawns(score)
+
+            best_move = None
+
+            if info.get("pv"):
+                best_move = info["pv"][0].uci()
 
         except chess.engine.EngineError as error:
-            print("Analysis stopped:", error)
+            print(
+                f"Analysis failed at move {move_number}: "
+                f"{error}"
+            )
             break
+
+        positions.append({
+            "fen": fen,
+            "best_move": best_move,
+            "played_move": move.uci(),
+            "evaluation_white": evaluation,
+            "depth": depth,
+            "game_result": game.headers.get("Result", "*"),
+            "source": source
+        })
 
         board.push(move)
 
     return positions
 
 
-def analyse_pgn_file(path, engine, depth):
-    """Analyse every game inside one PGN file."""
+# ---------------------------------------------------------
+# ANALYSE ALL GAMES IN A FILE
+# ---------------------------------------------------------
 
-    all_positions = []
+def analyse_file(
+    engine,
+    path,
+    source,
+    depth
+):
 
-    with path.open("r", encoding="utf-8") as pgn_file:
+    results = []
 
-        game_number = 0
+    try:
+        with path.open(
+            "r",
+            encoding="utf-8",
+            errors="replace"
+        ) as pgn_file:
 
-        while True:
-            game = chess.pgn.read_game(pgn_file)
+            game_number = 0
 
-            if game is None:
-                break
+            while True:
+                game = chess.pgn.read_game(pgn_file)
 
-            game_number += 1
+                if game is None:
+                    break
 
-            print(
-                f"  Analysing game {game_number}: "
-                f"{path.name}"
-            )
+                game_number += 1
 
-            positions = analyse_game(game, engine, depth)
-            all_positions.extend(positions)
+                print(
+                    f"Analysing {path.name}, "
+                    f"game {game_number}..."
+                )
 
-    return all_positions
+                positions = analyse_game(
+                    engine,
+                    game,
+                    depth,
+                    source,
+                    game_number
+                )
 
+                results.append({
+                    "game_number": game_number,
+                    "source_file": path.name,
+                    "source": source,
+                    "headers": dict(game.headers),
+                    "positions": positions
+                })
+
+    except OSError as error:
+        print(f"Could not read {path}: {error}")
+
+    return results
+
+
+# ---------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------
 
 def main():
+
     parser = argparse.ArgumentParser(
         description="Analyse Project Zero chess games."
     )
 
     parser.add_argument(
         "--stockfish",
-        default=DEFAULT_STOCKFISH,
-        help="Stockfish executable path."
+        default="stockfish",
+        help="Path to the Stockfish executable."
     )
 
     parser.add_argument(
         "--depth",
         type=int,
-        default=DEFAULT_DEPTH,
+        default=12,
         help="Stockfish analysis depth."
     )
 
     args = parser.parse_args()
 
-    if args.depth < 1:
-        parser.error("Depth must be at least 1.")
-
-    OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
-
-    pgn_files = []
-
-    for folder in GAME_FOLDERS:
-        if folder.exists():
-            pgn_files.extend(folder.glob("*.pgn"))
-
-    if not pgn_files:
-        print("No PGN games found.")
-        return
-
-    print("Starting Stockfish analysis...")
-
-    engine = chess.engine.SimpleEngine.popen_uci(
-        args.stockfish
+    OUTPUT_FOLDER.mkdir(
+        parents=True,
+        exist_ok=True
     )
 
-    engine.configure({
-        "Threads": 1,
-        "Hash": 128,
-    })
+    print("Project Zero: Starting game analysis...")
+
+    engine = None
 
     try:
-        for pgn_path in sorted(pgn_files):
+        engine = chess.engine.SimpleEngine.popen_uci(
+            args.stockfish
+        )
 
-            print(f"\nReading {pgn_path.name}")
+        for folder in GAME_FOLDERS:
 
-            positions = analyse_pgn_file(
-                pgn_path,
-                engine,
-                args.depth
-            )
+            source = folder.name
 
-            output = {
-                "source_file": pgn_path.name,
-                "analysed_at": datetime.now(
-                    timezone.utc
-                ).isoformat(),
-                "engine": "Stockfish",
-                "depth": args.depth,
-                "positions": positions,
-            }
+            if not folder.exists():
+                print(f"Skipping missing folder: {folder}")
+                continue
 
-            output_path = OUTPUT_FOLDER / (
-                pgn_path.stem + "_analysis.json"
-            )
-
-            output_path.write_text(
-                json.dumps(output, indent=2),
-                encoding="utf-8"
-            )
+            pgn_files = sorted(folder.glob("*.pgn"))
 
             print(
-                f"Saved {len(positions)} positions to "
-                f"{output_path.name}"
+                f"\nFound {len(pgn_files)} games files "
+                f"in {source}."
             )
 
-    finally:
-        engine.quit()
+            for path in pgn_files:
 
-    print("\nAnalysis complete!")
+                analysed_games = analyse_file(
+                    engine,
+                    path,
+                    source,
+                    args.depth
+                )
+
+                if not analysed_games:
+                    continue
+
+                output_name = (
+                    f"{source}_{path.stem}_analysis.json"
+                )
+
+                output_path = OUTPUT_FOLDER / output_name
+
+                data = {
+                    "project": "Project Zero",
+                    "version": "0.2",
+                    "source": source,
+                    "source_file": path.name,
+                    "analysis_depth": args.depth,
+                    "games": analysed_games
+                }
+
+                with output_path.open(
+                    "w",
+                    encoding="utf-8"
+                ) as output_file:
+
+                    json.dump(
+                        data,
+                        output_file,
+                        indent=2
+                    )
+
+                print(
+                    f"Saved analysis: {output_path.name}"
+                )
+
+    except (chess.engine.EngineError, OSError) as error:
+        print(f"Analysis error: {error}")
+
+    finally:
+        if engine is not None:
+            engine.quit()
+
+    print("\nProject Zero: Game analysis finished.")
 
 
 if __name__ == "__main__":
