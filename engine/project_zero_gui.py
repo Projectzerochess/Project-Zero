@@ -34,13 +34,13 @@ from PySide6.QtWidgets import (
     QDialog, QSizePolicy, QSpinBox,
     QComboBox, QProgressBar, QGroupBox,
     QInputDialog
-)
 
 from project_zero import (
     choose_ai_move,
     choose_ai_move_time,
     save_game,
-    save_battle_game
+    save_battle_game,
+    get_neural_engine
 )
 
 from sync_service import SyncService
@@ -457,6 +457,7 @@ class ReplayWindow(QDialog):
 
         self.current_index = 0
         self.create_interface()
+        self.update_neural_status()
 
     def create_interface(self):
 
@@ -768,7 +769,44 @@ class ProjectZero(QMainWindow):
         """Request an upload without blocking the chess GUI."""
         if self.sync_service is not None:
             self.sync_service.trigger()
+            
+    # -----------------------------------------------------
+    # NEURAL NETWORK STATUS
+    # -----------------------------------------------------
 
+    def update_neural_status(self):
+        """Display the currently loaded neural model."""
+
+        neural_engine = get_neural_engine()
+
+        if neural_engine is None:
+            self.neural_status.setText(
+                "Neural Network: Not available\n"
+                "Using traditional chess evaluation."
+            )
+            return
+
+        information = neural_engine.get_model_information()
+
+        if not information.get("loaded"):
+            self.neural_status.setText(
+                "Neural Network: Not loaded"
+            )
+            return
+
+        version = information.get(
+            "model_version", "Unknown"
+        )
+
+        device = information.get(
+            "device", "Unknown"
+        )
+
+        self.neural_status.setText(
+            f"Neural Network: Active\n"
+            f"Model version: {version}\n"
+            f"Device: {device}"
+        )
     # -----------------------------------------------------
     # INTERFACE
     # -----------------------------------------------------
@@ -802,7 +840,22 @@ class ProjectZero(QMainWindow):
         tagline.setStyleSheet(
             "color: #aaaaaa; font-size: 13px;"
         )
+        self.neural_status = QLabel(
+            "Neural Network: Checking..."
+        )
 
+        self.neural_status.setWordWrap(True)
+
+        self.neural_status.setStyleSheet("""
+            QLabel {
+                color: #9fc47e;
+                background-color: #252525;
+                border: 1px solid #444444;
+                border-radius: 5px;
+                padding: 8px;
+                font-size: 12px;
+            }
+        """)
         self.status = QLabel("Your move — White")
         self.status.setStyleSheet(
             "color: white; font-size: 16px;"
@@ -840,9 +893,10 @@ class ProjectZero(QMainWindow):
 
         side.insertWidget(0, title)
         side.insertWidget(1, tagline)
-        side.insertWidget(2, self.status)
-        side.insertWidget(3, history_title)
-        side.insertWidget(4, self.history)
+        side.insertWidget(2, self.neural_status)
+        side.insertWidget(3, self.status)
+        side.insertWidget(4, history_title)
+        side.insertWidget(5, self.history)
 
         # Engine Battle section.
         battle_group = QGroupBox("ENGINE BATTLE")
@@ -1038,6 +1092,9 @@ class ProjectZero(QMainWindow):
             self.request_github_sync()
 
     def new_game(self):
+        self.status.setText("Your move — White")
+        self.refresh_board()
+        self.update_neural_status()
 
         self.board.reset()
         self.history.clear()
