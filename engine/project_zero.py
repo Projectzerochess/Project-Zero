@@ -280,19 +280,25 @@ def save_game(board, result):
     print(f"Game saved to: {filename}")
     return filename
 
-    """Save one completed Project Zero vs Stockfish game as a PGN."""
-    games_folder = Path("games")
-    games_folder.mkdir(exist_ok=True)
+
+def save_battle_game(board, result, project_zero_color, termination="Normal"):
+    """Save one completed Project Zero vs Stockfish game."""
+    games_folder = Path("games") / "stockfish"
+    games_folder.mkdir(parents=True, exist_ok=True)
 
     game = chess.pgn.Game()
     game.setup(chess.Board())
+
     game.headers["Event"] = "Project Zero vs Stockfish"
+
     game.headers["White"] = (
         "Project Zero" if project_zero_color == chess.WHITE else "Stockfish"
     )
+
     game.headers["Black"] = (
         "Stockfish" if project_zero_color == chess.WHITE else "Project Zero"
     )
+
     game.headers["Result"] = result
     game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
     game.headers["Termination"] = termination
@@ -307,8 +313,8 @@ def save_game(board, result):
     with filename.open("w", encoding="utf-8") as file:
         print(game, file=file, end="\n\n")
 
+    print(f"Battle saved to: {filename}")
     return filename
-
 
 def play_game():
     board = chess.Board()
