@@ -1,9 +1,9 @@
 
 """
 Project Zero - Neural Network Training
-Version: 0.1
+Version: 0.2
 
-Trains Project Zero using Stockfish analysis datasets.
+Trains Project Zero using its prepared chess dataset.
 
 Input:
     training/datasets/project_zero_dataset.npz
@@ -11,6 +11,17 @@ Input:
 Outputs:
     models/candidate/project_zero_candidate.pt
     training/checkpoints/latest_checkpoint.pt
+    training/checkpoints/training_history.json
+
+Features:
+- Training and validation
+- Resume interrupted training
+- Automatic best-candidate saving
+- Gradient clipping
+- Training history tracking
+- Dataset validation
+- CPU and CUDA support
+- Candidate model metadata
 """
 
 import argparse
@@ -45,6 +56,12 @@ CHECKPOINT_FILE = (
     CHECKPOINT_FOLDER / "latest_checkpoint.pt"
 )
 
+HISTORY_FILE = (
+    CHECKPOINT_FOLDER / "training_history.json"
+)
+
+POLICY_SIZE = 64 * 64 * 5
+
 
 def load_dataset():
     """Load and validate the prepared chess dataset."""
@@ -56,6 +73,18 @@ def load_dataset():
         )
 
     with np.load(DATASET_FILE, allow_pickle=False) as data:
+        required = (
+            "boards",
+            "policy_targets",
+            "value_targets"
+        )
+
+        for key in required:
+            if key not in data:
+                raise ValueError(
+                    f"Dataset is missing required array: {key}"
+                )
+
         boards = data["boards"]
         policies = data["policy_targets"]
         values = data["value_targets"]
@@ -66,21 +95,54 @@ def load_dataset():
         )
 
     if boards.ndim != 4 or boards.shape[1:] != (18, 8, 8):
-        raise ValueError("Unexpected board encoding shape.")
+        raise ValueError(
+            "Unexpected board encoding shape."
+        )
+
+    if policies.ndim != 1:
+        raise ValueError(
+            "Policy targets must be a one-dimensional array."
+        )
+
+    if values.ndim not in (1, 2):
+        raise ValueError(
+            "Value targets must be a one-dimensional or column array."
+        )
+
+    if values.ndim == 2 and values.shape[1] != 1:
+        raise ValueError(
+            "Value targets must have one value per position."
+        )
 
     if not (
         len(boards) == len(policies) == len(values)
     ):
-        raise ValueError("Dataset arrays have different lengths.")
+        raise ValueError(
+            "Dataset arrays have different lengths."
+        )
 
     if not (
         np.isfinite(boards).all()
         and np.isfinite(values).all()
     ):
-        raise ValueError("Dataset contains invalid numerical values.")
+        raise ValueError(
+            "Dataset contains invalid numerical values."
+        )
 
-    if np.any(policies < 0) or np.any(policies >= 64 * 64 * 5):
-        raise ValueError("Dataset contains invalid policy targets.")
+    if not np.issubdtype(policies.dtype, np.integer):
+        raise ValueError(
+            "Policy targets must contain integer values."
+        )
+
+    if np.any(policies < 0) or np.any(policies >= POLICY_SIZE):
+        raise ValueError(
+            "Dataset contains invalid policy targets."
+        )
+
+    if np.any(values < -1.0) or np.any(values > 1.0):
+        raise ValueError(
+            "Value targets must be between -1 and +1."
+        )
 
     boards_tensor = torch.from_numpy(
         boards.astype(np.float32)
@@ -93,6 +155,9 @@ def load_dataset():
     values_tensor = torch.from_numpy(
         values.astype(np.float32)
     ).reshape(-1, 1)
+
+    print("Dataset loaded successfully.")
+    print("Total positions:", len(boards_tensor))
 
     return TensorDataset(
         boards_tensor,
@@ -108,7 +173,7 @@ def calculate_validation_loss(
     value_loss_function,
     device
 ):
-    """Measure how well the model performs on validation positions."""
+    """Measure model performance on validation positions."""
 
     model.eval()
 
@@ -116,6 +181,7 @@ def calculate_validation_loss(
     total_positions = 0
 
     with torch.no_grad():
+
         for boards, policies, values in loader:
 
             boards = boards.to(device)
@@ -125,30 +191,46 @@ def calculate_validation_loss(
             policy_output, value_output = model(boards)
 
             policy_loss = policy_loss_function(
-                policy_output, policies
+                policy_output,
+                policies
             )
 
             value_loss = value_loss_function(
-                value_output, values
+                value_output,
+                values
             )
 
             loss = policy_loss + value_loss
 
-            batch_size = boards.size(0)
+            batch_count = boards.size(0)
 
-            total_loss += loss.item() * batch_size
-            total_positions += batch_size
+            total_loss += loss.item() * batch_count
+            total_positions += batch_count
+
+    if total_positions == 0:
+        raise ValueError(
+            "Validation dataset is empty."
+        )
 
     return total_loss / total_positions
+
+
+def save_history(history):
+    """Save training history as a readable JSON file."""
+
+    with HISTORY_FILE.open("w", encoding="utf-8") as file:
+        json.dump(history, file, indent=4)
 
 
 def save_checkpoint(
     model,
     optimizer,
     epoch,
-    best_loss
+    best_loss,
+    history,
+    dataset_size
 ):
-    """Save training progress."""
+    """Save training progress so it can be resumed."""
 
     torch.save(
         {
@@ -156,12 +238,20 @@ def save_checkpoint(
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "best_validation_loss": best_loss,
+            "history": history,
+            "dataset_size": dataset_size,
         },
         CHECKPOINT_FILE
     )
 
 
-def save_candidate(model, validation_loss, epoch):
+def save_candidate(
+    model,
+    validation_loss,
+    epoch,
+    dataset_size,
+    training_settings
+):
     """Save the best experimental neural network."""
 
     torch.save(
@@ -171,7 +261,10 @@ def save_candidate(model, validation_loss, epoch):
             "residual_blocks": 4,
             "epoch": epoch,
             "validation_loss": validation_loss,
-            "training_source": "Stockfish analysis",
+            "dataset_size": dataset_size,
+            "training_settings": training_settings,
+            "training_source": "Project Zero analysis dataset",
+            "model_version": "0.2",
         },
         CANDIDATE_FILE
     )
@@ -183,25 +276,36 @@ def train_model(
     learning_rate=0.001,
     resume=False
 ):
-    """Train Project Zero's neural network."""
+    """
+    Train Project Zero's neural network.
+
+    When resuming, epochs means the desired final epoch number.
+    For example, resuming at epoch 5 with --epochs 10
+    trains epochs 6 through 10.
+    """
 
     CANDIDATE_FOLDER.mkdir(
-        parents=True, exist_ok=True
+        parents=True,
+        exist_ok=True
     )
 
     CHECKPOINT_FOLDER.mkdir(
-        parents=True, exist_ok=True
+        parents=True,
+        exist_ok=True
     )
 
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
 
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
+
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    print("Project Zero training started.")
+    print("\nProject Zero training started.")
     print("Training device:", device)
 
     dataset = load_dataset()
@@ -209,10 +313,18 @@ def train_model(
     total_positions = len(dataset)
 
     validation_count = max(
-        1, int(total_positions * 0.1)
+        1,
+        int(total_positions * 0.1)
     )
 
-    training_count = total_positions - validation_count
+    training_count = (
+        total_positions - validation_count
+    )
+
+    if training_count < 1:
+        raise ValueError(
+            "Not enough positions for training and validation."
+        )
 
     training_data, validation_data = random_split(
         dataset,
@@ -223,13 +335,15 @@ def train_model(
     training_loader = DataLoader(
         training_data,
         batch_size=batch_size,
-        shuffle=True
+        shuffle=True,
+        num_workers=0
     )
 
     validation_loader = DataLoader(
         validation_data,
         batch_size=batch_size,
-        shuffle=False
+        shuffle=False,
+        num_workers=0
     )
 
     model = create_model().to(device)
@@ -244,8 +358,10 @@ def train_model(
 
     start_epoch = 1
     best_validation_loss = float("inf")
+    history = []
 
     if resume:
+
         if not CHECKPOINT_FILE.exists():
             raise FileNotFoundError(
                 "No training checkpoint exists to resume."
@@ -266,21 +382,60 @@ def train_model(
 
         start_epoch = checkpoint["epoch"] + 1
 
-        best_validation_loss = checkpoint[
-            "best_validation_loss"
-        ]
+        best_validation_loss = checkpoint.get(
+            "best_validation_loss",
+            float("inf")
+        )
+
+        history = checkpoint.get(
+            "history",
+            []
+        )
+
+        previous_dataset_size = checkpoint.get(
+            "dataset_size"
+        )
+
+        if (
+            previous_dataset_size is not None
+            and previous_dataset_size != total_positions
+        ):
+            print(
+                "\nWARNING: The dataset size has changed "
+                "since the checkpoint was created."
+            )
+
+            print(
+                "The previous model will continue training "
+                "on the current dataset."
+            )
 
         print("Resuming from epoch:", start_epoch)
 
-    print("Training positions:", training_count)
+    print("\nTraining positions:", training_count)
     print("Validation positions:", validation_count)
+    print("Total positions:", total_positions)
+
+    training_settings = {
+        "batch_size": batch_size,
+        "learning_rate": learning_rate,
+        "target_epochs": epochs,
+        "validation_percentage": 10,
+    }
+
+    if start_epoch > epochs:
+        print(
+            "\nThe checkpoint has already reached "
+            "the requested final epoch."
+        )
+        return
 
     for epoch in range(start_epoch, epochs + 1):
 
         model.train()
 
         total_loss = 0.0
-        total_positions = 0
+        total_positions_trained = 0
 
         for boards, policies, values in training_loader:
 
@@ -293,11 +448,13 @@ def train_model(
             policy_output, value_output = model(boards)
 
             policy_loss = policy_loss_function(
-                policy_output, policies
+                policy_output,
+                policies
             )
 
             value_loss = value_loss_function(
-                value_output, values
+                value_output,
+                values
             )
 
             loss = policy_loss + value_loss
@@ -305,17 +462,20 @@ def train_model(
             loss.backward()
 
             torch.nn.utils.clip_grad_norm_(
-                model.parameters(), max_norm=1.0
+                model.parameters(),
+                max_norm=1.0
             )
 
             optimizer.step()
 
-            batch_size_actual = boards.size(0)
+            batch_count = boards.size(0)
 
-            total_loss += loss.item() * batch_size_actual
-            total_positions += batch_size_actual
+            total_loss += loss.item() * batch_count
+            total_positions_trained += batch_count
 
-        training_loss = total_loss / total_positions
+        training_loss = (
+            total_loss / total_positions_trained
+        )
 
         validation_loss = calculate_validation_loss(
             model,
@@ -326,17 +486,24 @@ def train_model(
         )
 
         print(
-            f"Epoch {epoch}/{epochs} | "
-            f"Training loss: {training_loss:.4f} | "
+            f"\nEpoch {epoch}/{epochs}"
+        )
+
+        print(
+            f"Training loss: {training_loss:.4f}"
+        )
+
+        print(
             f"Validation loss: {validation_loss:.4f}"
         )
 
-        save_checkpoint(
-            model,
-            optimizer,
-            epoch,
-            best_validation_loss
-        )
+        epoch_record = {
+            "epoch": epoch,
+            "training_loss": training_loss,
+            "validation_loss": validation_loss,
+        }
+
+        history.append(epoch_record)
 
         if validation_loss < best_validation_loss:
 
@@ -345,26 +512,38 @@ def train_model(
             save_candidate(
                 model,
                 validation_loss,
-                epoch
+                epoch,
+                total_positions,
+                training_settings
             )
 
             print("New best candidate model saved!")
 
-        # Update the checkpoint with the latest best loss.
         save_checkpoint(
             model,
             optimizer,
             epoch,
-            best_validation_loss
+            best_validation_loss,
+            history,
+            total_positions
         )
 
+        save_history(history)
+
     print("\nTraining finished!")
-    print("Best validation loss:", best_validation_loss)
+
+    print(
+        "Best validation loss:",
+        best_validation_loss
+    )
+
     print("Candidate model:", CANDIDATE_FILE)
     print("Checkpoint:", CHECKPOINT_FILE)
+    print("Training history:", HISTORY_FILE)
 
 
 def main():
+
     parser = argparse.ArgumentParser(
         description="Train Project Zero's neural network."
     )
@@ -372,7 +551,8 @@ def main():
     parser.add_argument(
         "--epochs",
         type=int,
-        default=10
+        default=10,
+        help="Final epoch number to reach."
     )
 
     parser.add_argument(
