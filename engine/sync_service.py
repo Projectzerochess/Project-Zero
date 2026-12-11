@@ -1,4 +1,16 @@
 
+"""
+Project Zero - GitHub Sync Service
+Version: 0.2
+
+Features:
+- Background GitHub syncing
+- Automatic retry every 5 minutes
+- Immediate sync when requested
+- Handles missing credentials gracefully
+- Does not block the chess GUI
+"""
+
 import threading
 
 from github_sync import GitHubSync, GitHubSyncError
@@ -33,9 +45,11 @@ class SyncService:
         self.trigger()
 
     def trigger(self):
+        """Request an immediate synchronization."""
         self.wake_event.set()
 
     def stop(self):
+        """Stop the background synchronization thread."""
         self.stop_event.set()
         self.wake_event.set()
 
@@ -60,9 +74,9 @@ class SyncService:
                     "Project Zero: Connecting to GitHub..."
                 )
 
-                # Create the GitHub connection only when syncing.
-                # This prevents missing credentials from stopping
-                # the chess GUI from opening.
+                # Connect only when a sync is requested.
+                # Missing credentials won't prevent the GUI
+                # from opening.
                 if self.syncer is None:
                     self.syncer = GitHubSync()
 
@@ -78,12 +92,14 @@ class SyncService:
 
             except GitHubSyncError as error:
                 self.syncer = None
+
                 print(
                     f"Project Zero: GitHub sync failed: {error}"
                 )
 
             except Exception as error:
                 self.syncer = None
+
                 print(
                     f"Project Zero: Unexpected sync error: {error}"
                 )
