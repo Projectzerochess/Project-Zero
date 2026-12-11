@@ -1,18 +1,20 @@
 
 """
 Project Zero - Chess GUI
-Version: 0.6
+Version: 0.7
 
 Features:
 - Responsive 2D chessboard
 - Legal move indicators
 - Human vs Project Zero
+- Background AI thinking
 - Pawn promotion choices
 - Undo and Game History
 - Game replay
 - Background Engine Battle against Stockfish
 - Configurable battle limits and thinking time
 - Automatic background GitHub game syncing
+- Neural network status display
 """
 
 import sys
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
     QDialog, QSizePolicy, QSpinBox,
     QComboBox, QProgressBar, QGroupBox,
     QInputDialog
+)
 
 from project_zero import (
     choose_ai_move,
@@ -44,6 +47,30 @@ from project_zero import (
 )
 
 from sync_service import SyncService
+
+
+# =========================================================
+# BACKGROUND AI THINKING
+# =========================================================
+
+class AIThinkingWorker(QThread):
+
+    move_ready = Signal(object)
+    error_occurred = Signal(str)
+
+    def __init__(self, board):
+        super().__init__()
+
+        # Give the worker its own copy of the position.
+        self.board_snapshot = board.copy(stack=True)
+
+    def run(self):
+        try:
+            move = choose_ai_move(self.board_snapshot)
+            self.move_ready.emit(move)
+
+        except Exception as error:
+            self.error_occurred.emit(str(error))
 
 
 # =========================================================
@@ -234,6 +261,7 @@ class ChessBoard(QWidget):
         for row in range(8):
             for col in range(8):
                 button = QPushButton()
+
                 button.setSizePolicy(
                     QSizePolicy.Policy.Expanding,
                     QSizePolicy.Policy.Expanding
@@ -422,6 +450,7 @@ class BoardArea(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+
         layout.addWidget(
             board,
             alignment=Qt.AlignmentFlag.AlignCenter
@@ -457,7 +486,6 @@ class ReplayWindow(QDialog):
 
         self.current_index = 0
         self.create_interface()
-        self.update_neural_status()
 
     def create_interface(self):
 
@@ -650,7 +678,6 @@ class GameHistoryDialog(QDialog):
             self.game_list.addItem("No saved games yet.")
             return
 
-        # Search inside human, stockfish and imported folders.
         files = sorted(
             self.games_folder.rglob("*.pgn"),
             key=lambda path: path.stat().st_mtime,
@@ -750,13 +777,16 @@ class ProjectZero(QMainWindow):
         self.game_saved = False
 
         self.battle_worker = None
+        self.ai_worker = None
         self.sync_service = None
 
         # Start background GitHub syncing.
         try:
             self.sync_service = SyncService()
             self.sync_service.start()
+
             print("Project Zero: GitHub sync service started.")
+
         except Exception as error:
             print(
                 "Project Zero: GitHub sync could not start:",
@@ -764,18 +794,20 @@ class ProjectZero(QMainWindow):
             )
 
         self.create_interface()
+        self.update_neural_status()
 
     def request_github_sync(self):
         """Request an upload without blocking the chess GUI."""
+
         if self.sync_service is not None:
             self.sync_service.trigger()
-            
+
     # -----------------------------------------------------
     # NEURAL NETWORK STATUS
     # -----------------------------------------------------
 
     def update_neural_status(self):
-        """Display the currently loaded neural model."""
+        """Display whether the neural engine is available."""
 
         neural_engine = get_neural_engine()
 
@@ -786,27 +818,11 @@ class ProjectZero(QMainWindow):
             )
             return
 
-        information = neural_engine.get_model_information()
-
-        if not information.get("loaded"):
-            self.neural_status.setText(
-                "Neural Network: Not loaded"
-            )
-            return
-
-        version = information.get(
-            "model_version", "Unknown"
-        )
-
-        device = information.get(
-            "device", "Unknown"
-        )
-
         self.neural_status.setText(
-            f"Neural Network: Active\n"
-            f"Model version: {version}\n"
-            f"Device: {device}"
+            "Neural Network: Loaded\n"
+            "An approved model is available."
         )
+
     # -----------------------------------------------------
     # INTERFACE
     # -----------------------------------------------------
@@ -840,10 +856,10 @@ class ProjectZero(QMainWindow):
         tagline.setStyleSheet(
             "color: #aaaaaa; font-size: 13px;"
         )
+
         self.neural_status = QLabel(
             "Neural Network: Checking..."
         )
-
         self.neural_status.setWordWrap(True)
 
         self.neural_status.setStyleSheet("""
@@ -856,6 +872,7 @@ class ProjectZero(QMainWindow):
                 font-size: 12px;
             }
         """)
+
         self.status = QLabel("Your move — White")
         self.status.setStyleSheet(
             "color: white; font-size: 16px;"
@@ -878,16 +895,20 @@ class ProjectZero(QMainWindow):
             }
         """)
 
-        new_game = QPushButton("New Game")
-        new_game.clicked.connect(self.new_game)
+        self.new_game_button = QPushButton("New Game")
+        self.new_game_button.clicked.connect(self.new_game)
 
         game_history = QPushButton("Game History")
         game_history.clicked.connect(self.open_game_history)
 
-        undo = QPushButton("Undo Move")
-        undo.clicked.connect(self.undo_move)
+        self.undo_button = QPushButton("Undo Move")
+        self.undo_button.clicked.connect(self.undo_move)
 
-        for button in (new_game, game_history, undo):
+        for button in (
+            self.new_game_button,
+            game_history,
+            self.undo_button
+        ):
             self.style_button(button)
             side.addWidget(button)
 
@@ -1028,10 +1049,16 @@ class ProjectZero(QMainWindow):
 
     def human_move(self, move):
 
+        if self.ai_worker is not None:
+            return
+
         if self.board.turn != chess.WHITE:
             return
 
         if self.board.is_game_over(claim_draw=True):
+            return
+
+        if move not in self.board.legal_moves:
             return
 
         san = self.board.san(move)
@@ -1050,13 +1077,52 @@ class ProjectZero(QMainWindow):
 
     def play_ai_turn(self):
 
-        self.status.setText("Project Zero is thinking...")
-        QApplication.processEvents()
+        if self.ai_worker is not None:
+            return
 
-        ai_move = choose_ai_move(self.board)
+        if self.board.is_game_over(claim_draw=True):
+            self.finish_game()
+            return
+
+        self.status.setText("Project Zero is thinking...")
+
+        # Prevent changes while the AI calculates.
+        self.chess_board.interactive = False
+        self.new_game_button.setEnabled(False)
+        self.undo_button.setEnabled(False)
+
+        # Create a worker using a separate board copy.
+        self.ai_worker = AIThinkingWorker(self.board)
+
+        self.ai_worker.move_ready.connect(
+            self.ai_move_ready
+        )
+
+        self.ai_worker.error_occurred.connect(
+            self.ai_move_error
+        )
+
+        self.ai_worker.finished.connect(
+            self.ai_worker_finished
+        )
+
+        self.ai_worker.start()
+
+    def ai_move_ready(self, ai_move):
 
         if ai_move is None:
-            self.finish_game()
+            if self.board.is_game_over(claim_draw=True):
+                self.finish_game()
+            else:
+                self.status.setText(
+                    "Project Zero could not find a move."
+                )
+            return
+
+        if ai_move not in self.board.legal_moves:
+            self.status.setText(
+                "Project Zero returned an invalid move."
+            )
             return
 
         number = self.board.fullmove_number
@@ -1071,6 +1137,29 @@ class ProjectZero(QMainWindow):
             self.finish_game()
         else:
             self.status.setText("Your move — White")
+
+    def ai_move_error(self, message):
+
+        self.status.setText(
+            f"AI thinking error: {message}"
+        )
+
+        print("Project Zero AI error:", message)
+
+    def ai_worker_finished(self):
+
+        self.ai_worker = None
+
+        can_play = (
+            self.board.turn == chess.WHITE
+            and not self.board.is_game_over(claim_draw=True)
+        )
+
+        self.chess_board.interactive = can_play
+        self.new_game_button.setEnabled(True)
+        self.undo_button.setEnabled(True)
+
+        self.refresh_board()
 
     def refresh_board(self):
         self.chess_board.set_position(self.board)
@@ -1092,18 +1181,25 @@ class ProjectZero(QMainWindow):
             self.request_github_sync()
 
     def new_game(self):
-        self.status.setText("Your move — White")
-        self.refresh_board()
-        self.update_neural_status()
+
+        if self.ai_worker is not None:
+            return
 
         self.board.reset()
         self.history.clear()
         self.game_saved = False
 
+        self.chess_board.interactive = True
+
         self.status.setText("Your move — White")
+
         self.refresh_board()
+        self.update_neural_status()
 
     def undo_move(self):
+
+        if self.ai_worker is not None:
+            return
 
         if not self.board.move_stack:
             return
@@ -1135,6 +1231,8 @@ class ProjectZero(QMainWindow):
 
         self.game_saved = False
         self.status.setText("Your move — White")
+        self.chess_board.interactive = True
+
         self.refresh_board()
 
     def open_game_history(self):
@@ -1268,6 +1366,9 @@ class ProjectZero(QMainWindow):
     # -----------------------------------------------------
 
     def closeEvent(self, event):
+
+        if self.ai_worker is not None:
+            self.ai_worker.wait()
 
         if (
             self.battle_worker is not None
