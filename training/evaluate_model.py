@@ -1,16 +1,17 @@
 
 """
 Project Zero - Candidate Model Evaluation
-Version: 0.1
+Version: 0.2
 
-Tests a candidate neural network against the existing
+Evaluates a candidate neural network against the existing
 Project Zero minimax engine.
 
 The candidate plays using its policy network.
 The existing engine uses its normal search algorithm.
 
-Results are saved for review. This script does not
-automatically approve or replace the official model.
+Results are saved for review.
+This script never automatically approves or replaces
+the official model.
 """
 
 import argparse
@@ -42,28 +43,44 @@ RESULTS_FOLDER = (
 
 DEFAULT_GAMES = 20
 DEFAULT_SEARCH_DEPTH = 2
+DEFAULT_PASS_SCORE = 50.0
+
 MAX_PLIES = 300
+POLICY_SIZE = 64 * 64 * 5
 
 
 # Allow importing the existing Project Zero engine.
-sys.path.insert(0, str(ENGINE_FOLDER))
+if str(ENGINE_FOLDER) not in sys.path:
+    sys.path.insert(0, str(ENGINE_FOLDER))
 
 from project_zero import choose_ai_move
 
 
 def load_candidate(device):
-    """Load the experimental neural network."""
+    """Load the experimental neural network and metadata."""
 
     if not CANDIDATE_FILE.exists():
         raise FileNotFoundError(
             f"Candidate model not found: {CANDIDATE_FILE}"
         )
 
-    checkpoint = torch.load(
-        CANDIDATE_FILE,
-        map_location=device,
-        weights_only=True
-    )
+    try:
+        checkpoint = torch.load(
+            CANDIDATE_FILE,
+            map_location=device,
+            weights_only=True
+        )
+    except TypeError:
+        # Compatibility with older PyTorch versions.
+        checkpoint = torch.load(
+            CANDIDATE_FILE,
+            map_location=device
+        )
+
+    if "model_state_dict" not in checkpoint:
+        raise ValueError(
+            "Candidate checkpoint has no model state dictionary."
+        )
 
     model = create_model()
 
@@ -74,7 +91,25 @@ def load_candidate(device):
     model.to(device)
     model.eval()
 
-    return model
+    metadata = {
+        "model_version": checkpoint.get(
+            "model_version", "unknown"
+        ),
+        "training_epoch": checkpoint.get(
+            "epoch", "unknown"
+        ),
+        "training_validation_loss": checkpoint.get(
+            "validation_loss", "unknown"
+        ),
+        "training_dataset_size": checkpoint.get(
+            "dataset_size", "unknown"
+        ),
+        "training_source": checkpoint.get(
+            "training_source", "unknown"
+        )
+    }
+
+    return model, metadata
 
 
 def choose_neural_move(model, board, device):
@@ -88,6 +123,11 @@ def choose_neural_move(model, board, device):
 
     with torch.no_grad():
         policy, _value = model(board_tensor)
+
+    if policy.ndim != 2 or policy.shape[1] != POLICY_SIZE:
+        raise ValueError(
+            "Candidate returned an unexpected policy shape."
+        )
 
     legal_moves = list(board.legal_moves)
 
@@ -110,6 +150,11 @@ def choose_neural_move(model, board, device):
         indices_tensor
     )
 
+    if not torch.isfinite(legal_scores).all():
+        raise ValueError(
+            "Candidate returned invalid move scores."
+        )
+
     best_index = int(
         torch.argmax(legal_scores).item()
     )
@@ -119,7 +164,7 @@ def choose_neural_move(model, board, device):
 
 def play_game(model, device, candidate_color, search_depth):
     """
-    Play one game.
+    Play one evaluation game.
 
     The candidate neural network plays one colour.
     The existing Project Zero engine plays the other.
@@ -129,23 +174,30 @@ def play_game(model, device, candidate_color, search_depth):
 
     while (
         not board.is_game_over(claim_draw=True)
-        and board.fullmove_number <= MAX_PLIES // 2
+        and board.ply() < MAX_PLIES
     ):
 
         if board.turn == candidate_color:
+
             move = choose_neural_move(
                 model,
                 board,
                 device
             )
+
         else:
+
             move = choose_ai_move(
                 board,
                 depth=search_depth
             )
 
         if move is None or move not in board.legal_moves:
-            break
+            return {
+                "result": "incomplete",
+                "termination": "Invalid or missing move",
+                "moves": board.ply()
+            }
 
         board.push(move)
 
@@ -160,8 +212,10 @@ def play_game(model, device, candidate_color, search_depth):
 
     if outcome.winner is None:
         result = "draw"
+
     elif outcome.winner == candidate_color:
         result = "candidate_win"
+
     else:
         result = "current_engine_win"
 
@@ -172,23 +226,29 @@ def play_game(model, device, candidate_color, search_depth):
     }
 
 
-def evaluate_model(games, search_depth):
+def evaluate_model(
+    games,
+    search_depth,
+    pass_score=DEFAULT_PASS_SCORE
+):
     """Run the candidate model evaluation."""
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    print("Project Zero model evaluation")
+    print("\nProject Zero model evaluation")
     print("Device:", device)
     print("Games:", games)
     print("Current engine search depth:", search_depth)
+    print("Minimum passing score:", pass_score, "%")
 
-    model = load_candidate(device)
+    model, metadata = load_candidate(device)
 
     candidate_wins = 0
     engine_wins = 0
     draws = 0
+    incomplete_games = 0
 
     game_results = []
 
@@ -202,19 +262,31 @@ def evaluate_model(games, search_depth):
         )
 
         print(
-            f"\nGame {game_number}/{games} "
-            f"| Candidate: "
+            f"\nGame {game_number}/{games}"
+            f" | Candidate: "
             f"{'White' if candidate_color else 'Black'}"
         )
 
-        result = play_game(
-            model,
-            device,
-            candidate_color,
-            search_depth
-        )
+        try:
+            result = play_game(
+                model,
+                device,
+                candidate_color,
+                search_depth
+            )
+
+        except Exception as error:
+            print("Game evaluation error:", error)
+
+            result = {
+                "result": "incomplete",
+                "termination": "Evaluation error",
+                "error": str(error),
+                "moves": 0
+            }
 
         result["game_number"] = game_number
+
         result["candidate_color"] = (
             "white" if candidate_color else "black"
         )
@@ -227,8 +299,11 @@ def evaluate_model(games, search_depth):
         elif result["result"] == "current_engine_win":
             engine_wins += 1
 
-        else:
+        elif result["result"] == "draw":
             draws += 1
+
+        else:
+            incomplete_games += 1
 
         print(
             f"Result: {result['result']} "
@@ -240,19 +315,47 @@ def evaluate_model(games, search_depth):
             f"Engine {engine_wins} - Draws {draws}"
         )
 
+    completed_games = (
+        candidate_wins + engine_wins + draws
+    )
+
     candidate_score = (
         candidate_wins + draws * 0.5
     )
 
-    win_percentage = (
-        candidate_wins / games
-    ) * 100
+    if completed_games > 0:
 
-    score_percentage = (
-        candidate_score / games
-    ) * 100
+        win_percentage = (
+            candidate_wins / completed_games
+        ) * 100
+
+        score_percentage = (
+            candidate_score / completed_games
+        ) * 100
+
+    else:
+        win_percentage = 0.0
+        score_percentage = 0.0
+
+    # Passing is only a preliminary evaluation result.
+    passed = (
+        completed_games == games
+        and score_percentage >= pass_score
+    )
+
+    if completed_games != games:
+        evaluation_status = "INCOMPLETE"
+
+    elif passed:
+        evaluation_status = "PASSED - REVIEW REQUIRED"
+
+    else:
+        evaluation_status = "NOT PASSED"
 
     results = {
+        "project": "Project Zero",
+        "evaluation_version": "0.2",
+
         "evaluated_at": datetime.now(
             timezone.utc
         ).isoformat(),
@@ -261,9 +364,16 @@ def evaluate_model(games, search_depth):
             CANDIDATE_FILE.relative_to(PROJECT_ROOT)
         ),
 
+        "candidate_metadata": metadata,
+
         "opponent": "Existing Project Zero minimax engine",
-        "games": games,
+
+        "games_requested": games,
+        "games_completed": completed_games,
+        "incomplete_games": incomplete_games,
+
         "search_depth": search_depth,
+        "maximum_plies": MAX_PLIES,
 
         "candidate_wins": candidate_wins,
         "current_engine_wins": engine_wins,
@@ -277,9 +387,15 @@ def evaluate_model(games, search_depth):
             score_percentage, 2
         ),
 
+        "minimum_passing_score": pass_score,
+
+        "evaluation_passed": passed,
+        "evaluation_status": evaluation_status,
+
         "game_results": game_results,
 
-        "approval": "Manual review required"
+        "approval": "Manual review required",
+        "official_model_replaced": False
     }
 
     RESULTS_FOLDER.mkdir(
@@ -302,16 +418,31 @@ def evaluate_model(games, search_depth):
     )
 
     print("\n========== EVALUATION COMPLETE ==========")
+
     print("Candidate wins:", candidate_wins)
     print("Current engine wins:", engine_wins)
     print("Draws:", draws)
-    print("Candidate win percentage:", win_percentage)
-    print("Candidate score percentage:", score_percentage)
+    print("Incomplete games:", incomplete_games)
+
+    print(
+        "Candidate win percentage:",
+        round(win_percentage, 2)
+    )
+
+    print(
+        "Candidate score percentage:",
+        round(score_percentage, 2)
+    )
+
+    print("Evaluation status:", evaluation_status)
     print("Results saved to:", output_file)
+
     print("\nThe candidate has NOT been automatically approved.")
+    print("The official model has NOT been replaced.")
 
 
 def main():
+
     parser = argparse.ArgumentParser(
         description="Evaluate a Project Zero candidate model."
     )
@@ -328,6 +459,13 @@ def main():
         default=DEFAULT_SEARCH_DEPTH
     )
 
+    parser.add_argument(
+        "--pass-score",
+        type=float,
+        default=DEFAULT_PASS_SCORE,
+        help="Minimum candidate score percentage to pass."
+    )
+
     args = parser.parse_args()
 
     if args.games < 2:
@@ -336,9 +474,13 @@ def main():
     if args.depth < 1:
         parser.error("Search depth must be at least 1.")
 
+    if not 0 <= args.pass_score <= 100:
+        parser.error("Pass score must be between 0 and 100.")
+
     evaluate_model(
         games=args.games,
-        search_depth=args.depth
+        search_depth=args.depth,
+        pass_score=args.pass_score
     )
 
 
