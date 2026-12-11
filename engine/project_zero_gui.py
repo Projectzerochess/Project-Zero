@@ -1,34 +1,228 @@
 
+"""
+Project Zero - Chess GUI
+Version: 0.5
+
+Features:
+- Responsive 2D chessboard
+- Legal move indicators
+- Human vs Project Zero
+- Undo and Game History
+- Game replay
+- Background Engine Battle against Stockfish
+- Configurable battle limits and thinking time
+"""
+
 import sys
+import threading
 from pathlib import Path
 
 import chess
 import chess.svg
 import chess.pgn
+import chess.engine
 
-from PySide6.QtCore import QByteArray, QSize, Qt
+from PySide6.QtCore import (
+    QByteArray, QSize, Qt, QThread, Signal
+)
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication,
-    QMainWindow,
-    QWidget,
-    QHBoxLayout,
-    QVBoxLayout,
-    QGridLayout,
-    QLabel,
-    QPushButton,
-    QListWidget,
-    QListWidgetItem,
-    QDialog,
-    QSizePolicy,
+    QApplication, QMainWindow, QWidget,
+    QHBoxLayout, QVBoxLayout, QGridLayout,
+    QLabel, QPushButton, QListWidget,
+    QDialog, QSizePolicy, QSpinBox,
+    QComboBox, QProgressBar, QGroupBox
 )
 
-from project_zero import choose_ai_move, save_game
+from project_zero import (
+    choose_ai_move,
+    choose_ai_move_time,
+    save_game,
+    save_battle_game
+)
 
+
+# =========================================================
+# BACKGROUND ENGINE BATTLE
+# =========================================================
+
+class EngineBattleWorker(QThread):
+    """Runs Project Zero vs Stockfish independently of the GUI."""
+
+    status_changed = Signal(str)
+    stats_changed = Signal(int, int, int, int, int)
+    battle_done = Signal(str)
+    error_occurred = Signal(str)
+
+    def __init__(
+        self,
+        max_games,
+        target_wins,
+        thinking_time,
+        stockfish_path="stockfish"
+    ):
+        super().__init__()
+
+        self.max_games = max_games
+        self.target_wins = target_wins
+        self.thinking_time = thinking_time
+        self.stockfish_path = stockfish_path
+
+        self.stop_event = threading.Event()
+
+        self.games = 0
+        self.pz_wins = 0
+        self.stockfish_wins = 0
+        self.draws = 0
+
+    def stop(self):
+        """Request that the battle stops safely."""
+        self.stop_event.set()
+
+    def run(self):
+        engine = None
+
+        try:
+            self.status_changed.emit(
+                "Connecting to Stockfish..."
+            )
+
+            engine = chess.engine.SimpleEngine.popen_uci(
+                self.stockfish_path
+            )
+
+            self.status_changed.emit(
+                "Engine Battle is running in the background."
+            )
+
+            while (
+                self.games < self.max_games
+                and self.pz_wins < self.target_wins
+                and not self.stop_event.is_set()
+            ):
+
+                board = chess.Board()
+
+                # Alternate colours for fairness.
+                if self.games % 2 == 0:
+                    pz_color = chess.WHITE
+                else:
+                    pz_color = chess.BLACK
+
+                self.status_changed.emit(
+                    f"Playing game {self.games + 1}..."
+                )
+
+                while not board.is_game_over(claim_draw=True):
+
+                    if self.stop_event.is_set():
+                        break
+
+                    if board.turn == pz_color:
+
+                        move = choose_ai_move_time(
+                            board,
+                            self.thinking_time,
+                            self.stop_event
+                        )
+
+                    else:
+
+                        result = engine.play(
+                            board,
+                            chess.engine.Limit(
+                                time=self.thinking_time
+                            )
+                        )
+
+                        move = result.move
+
+                    if self.stop_event.is_set():
+                        break
+
+                    if move is None:
+                        break
+
+                    board.push(move)
+
+                # Do not save unfinished games.
+                if self.stop_event.is_set():
+                    break
+
+                outcome = board.outcome(claim_draw=True)
+
+                if outcome is None:
+                    break
+
+                result = outcome.result()
+
+                if result == "1/2-1/2":
+                    self.draws += 1
+
+                elif (
+                    result == "1-0"
+                    and pz_color == chess.WHITE
+                ):
+                    self.pz_wins += 1
+
+                elif (
+                    result == "0-1"
+                    and pz_color == chess.BLACK
+                ):
+                    self.pz_wins += 1
+
+                else:
+                    self.stockfish_wins += 1
+
+                self.games += 1
+
+                save_battle_game(
+                    board,
+                    result,
+                    pz_color,
+                    outcome.termination.name
+                )
+
+                self.stats_changed.emit(
+                    self.games,
+                    self.pz_wins,
+                    self.stockfish_wins,
+                    self.draws,
+                    self.max_games
+                )
+
+            if self.stop_event.is_set():
+                reason = "Battle manually stopped."
+
+            elif self.pz_wins >= self.target_wins:
+                reason = "Project Zero reached its win target."
+
+            elif self.games >= self.max_games:
+                reason = "Maximum number of games reached."
+
+            else:
+                reason = "Battle finished."
+
+            self.battle_done.emit(reason)
+
+        except Exception as error:
+            self.error_occurred.emit(str(error))
+            self.battle_done.emit("Battle stopped because of an error.")
+
+        finally:
+            if engine is not None:
+                try:
+                    engine.quit()
+                except Exception:
+                    pass
+
+
+# =========================================================
+# CHESSBOARD
+# =========================================================
 
 class ChessBoard(QWidget):
-    """Resizable chessboard with legal move indicators."""
 
     def __init__(self, interactive=True, parent=None):
         super().__init__(parent)
@@ -52,7 +246,9 @@ class ChessBoard(QWidget):
 
         for row in range(8):
             for col in range(8):
+
                 button = QPushButton()
+
                 button.setSizePolicy(
                     QSizePolicy.Policy.Expanding,
                     QSizePolicy.Policy.Expanding
@@ -69,6 +265,7 @@ class ChessBoard(QWidget):
         self.update_board()
 
     def create_piece_icon(self, symbol):
+
         piece = chess.Piece.from_symbol(symbol)
         svg = chess.svg.piece(piece, size=120)
 
@@ -86,20 +283,29 @@ class ChessBoard(QWidget):
         return QIcon(pixmap)
 
     def resizeEvent(self, event):
+
         super().resizeEvent(event)
 
-        square_size = max(32, min(self.width(), self.height()) // 8)
+        square_size = max(
+            32,
+            min(self.width(), self.height()) // 8
+        )
+
         icon_size = max(28, int(square_size * 0.86))
 
         for button in self.buttons.values():
-            button.setIconSize(QSize(icon_size, icon_size))
+            button.setIconSize(
+                QSize(icon_size, icon_size)
+            )
 
     def set_position(self, board):
+
         self.board = board.copy()
         self.selected_square = None
         self.update_board()
 
     def square_clicked(self, row, col):
+
         if not self.interactive or self.on_move is None:
             return
 
@@ -107,6 +313,7 @@ class ChessBoard(QWidget):
         piece = self.board.piece_at(square)
 
         if self.selected_square is None:
+
             if piece and piece.color == self.board.turn:
                 self.selected_square = square
 
@@ -118,7 +325,10 @@ class ChessBoard(QWidget):
             self.update_board()
             return
 
-        move = chess.Move(self.selected_square, square)
+        move = chess.Move(
+            self.selected_square,
+            square
+        )
 
         selected_piece = self.board.piece_at(
             self.selected_square
@@ -132,9 +342,12 @@ class ChessBoard(QWidget):
             move.promotion = chess.QUEEN
 
         if move in self.board.legal_moves:
+
             self.selected_square = None
             self.on_move(move)
+
         else:
+
             if piece and piece.color == self.board.turn:
                 self.selected_square = square
             else:
@@ -143,6 +356,7 @@ class ChessBoard(QWidget):
         self.update_board()
 
     def update_board(self):
+
         legal_targets = set()
 
         if self.selected_square is not None:
@@ -154,6 +368,7 @@ class ChessBoard(QWidget):
 
         for row in range(8):
             for col in range(8):
+
                 square = chess.square(col, 7 - row)
                 piece = self.board.piece_at(square)
                 button = self.buttons[(row, col)]
@@ -169,16 +384,19 @@ class ChessBoard(QWidget):
                     color = "#F6F669"
 
                 if piece:
+
                     button.setIcon(
                         self.piece_icons[piece.symbol()]
                     )
                     button.setText("")
 
                 elif square in legal_targets:
+
                     button.setIcon(QIcon())
                     button.setText("•")
 
                 else:
+
                     button.setIcon(QIcon())
                     button.setText("")
 
@@ -199,8 +417,11 @@ class ChessBoard(QWidget):
                 """)
 
 
+# =========================================================
+# BOARD RESIZING
+# =========================================================
+
 class BoardArea(QWidget):
-    """Keeps the chessboard square while resizing."""
 
     def __init__(self, board):
         super().__init__()
@@ -209,18 +430,24 @@ class BoardArea(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+
         layout.addWidget(
             board,
             alignment=Qt.AlignmentFlag.AlignCenter
         )
 
     def resizeEvent(self, event):
+
         super().resizeEvent(event)
 
         side = min(self.width(), self.height())
 
         self.board_widget.setFixedSize(side, side)
 
+
+# =========================================================
+# GAME REPLAY
+# =========================================================
 
 class ReplayWindow(QDialog):
 
@@ -244,6 +471,7 @@ class ReplayWindow(QDialog):
         self.create_interface()
 
     def create_interface(self):
+
         main = QHBoxLayout(self)
 
         self.board_widget = ChessBoard(interactive=False)
@@ -257,17 +485,11 @@ class ReplayWindow(QDialog):
         )
 
         self.move_list = QListWidget()
-        self.move_list.setStyleSheet("""
-            QListWidget {
-                background: #252525;
-                color: white;
-                font-size: 14px;
-                border: 1px solid #444;
-            }
-        """)
 
         replay_board = self.states[0]
+
         for move in self.game.mainline_moves():
+
             number = replay_board.fullmove_number
             notation = replay_board.san(move)
 
@@ -302,11 +524,20 @@ class ReplayWindow(QDialog):
 
         main.addLayout(side, 1)
 
-        self.setStyleSheet(
-            "QDialog { background-color: #181818; color: white; }"
-        )
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #181818;
+                color: white;
+            }
+            QListWidget {
+                background: #252525;
+                color: white;
+                border: 1px solid #444;
+            }
+        """)
 
     def show_move(self, row):
+
         if row < 0:
             self.current_index = 0
         else:
@@ -315,6 +546,7 @@ class ReplayWindow(QDialog):
         self.update_replay()
 
     def update_replay(self):
+
         self.board_widget.set_position(
             self.states[self.current_index]
         )
@@ -327,21 +559,35 @@ class ReplayWindow(QDialog):
             )
 
     def previous_move(self):
+
         if self.current_index > 0:
             self.current_index -= 1
+
+            self.move_list.blockSignals(True)
             self.move_list.setCurrentRow(
                 self.current_index - 1
             )
+            self.move_list.blockSignals(False)
+
             self.update_replay()
 
     def next_move(self):
+
         if self.current_index < len(self.states) - 1:
             self.current_index += 1
+
+            self.move_list.blockSignals(True)
             self.move_list.setCurrentRow(
                 self.current_index - 1
             )
+            self.move_list.blockSignals(False)
+
             self.update_replay()
 
+
+# =========================================================
+# GAME HISTORY
+# =========================================================
 
 class GameHistoryDialog(QDialog):
 
@@ -349,7 +595,7 @@ class GameHistoryDialog(QDialog):
         super().__init__(parent)
 
         self.setWindowTitle("Project Zero - Game History")
-        self.resize(650, 450)
+        self.resize(700, 500)
 
         self.games_folder = Path("games")
         self.games = []
@@ -358,6 +604,7 @@ class GameHistoryDialog(QDialog):
         self.load_games()
 
     def create_interface(self):
+
         layout = QHBoxLayout(self)
 
         left = QVBoxLayout()
@@ -369,33 +616,16 @@ class GameHistoryDialog(QDialog):
         )
 
         self.game_list = QListWidget()
-        self.game_list.setStyleSheet("""
-            QListWidget {
-                background: #252525;
-                color: white;
-                border: 1px solid #444;
-                font-size: 14px;
-            }
-        """)
-
         self.game_list.currentRowChanged.connect(
             self.show_game_details
         )
 
-        self.details = QLabel("Select a game to see its details.")
-        self.details.setWordWrap(True)
-        self.details.setStyleSheet(
-            "color: white; font-size: 14px;"
+        self.details = QLabel(
+            "Select a game to see its details."
         )
+        self.details.setWordWrap(True)
 
         self.moves = QListWidget()
-        self.moves.setStyleSheet("""
-            QListWidget {
-                background: #252525;
-                color: white;
-                border: 1px solid #444;
-            }
-        """)
 
         replay = QPushButton("Replay Selected Game")
         replay.clicked.connect(self.replay_game)
@@ -414,11 +644,24 @@ class GameHistoryDialog(QDialog):
         layout.addLayout(left, 1)
         layout.addLayout(right, 2)
 
-        self.setStyleSheet(
-            "QDialog { background-color: #181818; color: white; }"
-        )
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #181818;
+                color: white;
+            }
+            QListWidget {
+                background: #252525;
+                color: white;
+                border: 1px solid #444;
+                font-size: 14px;
+            }
+            QLabel {
+                color: white;
+            }
+        """)
 
     def load_games(self):
+
         self.games = []
         self.game_list.clear()
 
@@ -433,6 +676,7 @@ class GameHistoryDialog(QDialog):
         )
 
         for path in files:
+
             try:
                 with path.open("r", encoding="utf-8") as file:
                     game = chess.pgn.read_game(file)
@@ -443,13 +687,17 @@ class GameHistoryDialog(QDialog):
                 self.games.append((path, game))
 
                 result = game.headers.get("Result", "*")
+
                 modified = path.stat().st_mtime
-                date = __import__("datetime").datetime.fromtimestamp(
+
+                date = __import__(
+                    "datetime"
+                ).datetime.fromtimestamp(
                     modified
                 ).strftime("%Y-%m-%d")
 
                 self.game_list.addItem(
-                    f"{path.stem}   |   {result}   |   {date}"
+                    f"{path.stem} | {result} | {date}"
                 )
 
             except (OSError, ValueError):
@@ -459,6 +707,7 @@ class GameHistoryDialog(QDialog):
             self.game_list.addItem("No saved games yet.")
 
     def show_game_details(self, row):
+
         self.moves.clear()
 
         if row < 0 or row >= len(self.games):
@@ -469,6 +718,7 @@ class GameHistoryDialog(QDialog):
 
         self.details.setText(
             f"File: {path.name}\n"
+            f"Event: {game.headers.get('Event', 'Unknown')}\n"
             f"White: {game.headers.get('White', 'Unknown')}\n"
             f"Black: {game.headers.get('Black', 'Unknown')}\n"
             f"Result: {game.headers.get('Result', '*')}"
@@ -477,6 +727,7 @@ class GameHistoryDialog(QDialog):
         board = game.board()
 
         for move in game.mainline_moves():
+
             number = board.fullmove_number
             notation = board.san(move)
 
@@ -489,6 +740,7 @@ class GameHistoryDialog(QDialog):
             board.push(move)
 
     def replay_game(self):
+
         row = self.game_list.currentRow()
 
         if row < 0 or row >= len(self.games):
@@ -500,21 +752,32 @@ class GameHistoryDialog(QDialog):
         window.exec()
 
 
+# =========================================================
+# MAIN PROJECT ZERO WINDOW
+# =========================================================
+
 class ProjectZero(QMainWindow):
 
     def __init__(self):
         super().__init__()
 
         self.setWindowTitle("Project Zero")
-        self.resize(1150, 750)
-        self.setMinimumSize(900, 600)
+        self.resize(1200, 850)
+        self.setMinimumSize(950, 700)
 
         self.board = chess.Board()
         self.game_saved = False
 
+        self.battle_worker = None
+
         self.create_interface()
 
+    # -----------------------------------------------------
+    # INTERFACE
+    # -----------------------------------------------------
+
     def create_interface(self):
+
         central = QWidget()
         self.setCentralWidget(central)
 
@@ -529,7 +792,7 @@ class ProjectZero(QMainWindow):
         main.addWidget(self.board_area, 3)
 
         side = QVBoxLayout()
-        side.setSpacing(12)
+        side.setSpacing(10)
 
         title = QLabel("PROJECT ZERO")
         title.setStyleSheet("""
@@ -575,37 +838,153 @@ class ProjectZero(QMainWindow):
         undo.clicked.connect(self.undo_move)
 
         for button in (new_game, game_history, undo):
-            button.setMinimumHeight(40)
-            button.setStyleSheet("""
-                QPushButton {
-                    background-color: #779556;
-                    color: white;
-                    border: none;
-                    border-radius: 5px;
-                    font-size: 14px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #8eaa6c;
-                }
-            """)
+            self.style_button(button)
+            side.addWidget(button)
 
-        side.addWidget(title)
-        side.addWidget(tagline)
-        side.addSpacing(12)
-        side.addWidget(self.status)
-        side.addWidget(history_title)
-        side.addWidget(self.history)
-        side.addWidget(new_game)
-        side.addWidget(game_history)
-        side.addWidget(undo)
-        side.addStretch()
+        side.insertWidget(0, title)
+        side.insertWidget(1, tagline)
+        side.insertWidget(2, self.status)
+        side.insertWidget(3, history_title)
+        side.insertWidget(4, self.history)
+
+        # Engine Battle section.
+        battle_group = QGroupBox("ENGINE BATTLE")
+        battle_layout = QVBoxLayout(battle_group)
+
+        self.battle_status = QLabel("Ready to battle.")
+        self.battle_status.setWordWrap(True)
+
+        battle_layout.addWidget(self.battle_status)
+
+        battle_layout.addWidget(
+            QLabel("Maximum games:")
+        )
+
+        self.max_games_input = QSpinBox()
+        self.max_games_input.setRange(1, 100000)
+        self.max_games_input.setValue(1000)
+        battle_layout.addWidget(self.max_games_input)
+
+        battle_layout.addWidget(
+            QLabel("Project Zero win target:")
+        )
+
+        self.target_wins_input = QSpinBox()
+        self.target_wins_input.setRange(1, 100000)
+        self.target_wins_input.setValue(200)
+        battle_layout.addWidget(self.target_wins_input)
+
+        battle_layout.addWidget(
+            QLabel("Thinking time per move:")
+        )
+
+        self.thinking_time_input = QComboBox()
+
+        for value in (0.1, 0.25, 0.5, 1.0, 2.0):
+            self.thinking_time_input.addItem(
+                f"{value:g} seconds",
+                value
+            )
+
+        self.thinking_time_input.setCurrentIndex(2)
+        battle_layout.addWidget(self.thinking_time_input)
+
+        self.battle_progress = QProgressBar()
+        self.battle_progress.setRange(0, 1000)
+        self.battle_progress.setValue(0)
+        battle_layout.addWidget(self.battle_progress)
+
+        self.battle_stats = QLabel(
+            "Games: 0 | PZ wins: 0\n"
+            "Stockfish wins: 0 | Draws: 0"
+        )
+        self.battle_stats.setStyleSheet(
+            "color: white; font-size: 12px;"
+        )
+        battle_layout.addWidget(self.battle_stats)
+
+        self.start_battle_button = QPushButton(
+            "Start Engine Battle"
+        )
+        self.start_battle_button.clicked.connect(
+            self.start_battle
+        )
+        self.style_button(self.start_battle_button)
+        battle_layout.addWidget(self.start_battle_button)
+
+        self.stop_battle_button = QPushButton(
+            "Stop Battle"
+        )
+        self.stop_battle_button.clicked.connect(
+            self.stop_battle
+        )
+        self.style_button(self.stop_battle_button)
+        self.stop_battle_button.setEnabled(False)
+        battle_layout.addWidget(self.stop_battle_button)
+
+        side.addWidget(battle_group)
 
         main.addLayout(side, 1)
 
-        central.setStyleSheet("background-color: #181818;")
+        central.setStyleSheet("""
+            QWidget {
+                background-color: #181818;
+                color: white;
+            }
+            QGroupBox {
+                color: white;
+                font-weight: bold;
+                border: 1px solid #444;
+                border-radius: 5px;
+                margin-top: 8px;
+                padding-top: 8px;
+            }
+            QSpinBox, QComboBox {
+                background: #252525;
+                color: white;
+                border: 1px solid #555;
+                padding: 5px;
+            }
+            QProgressBar {
+                background: #252525;
+                color: white;
+                border: 1px solid #444;
+                text-align: center;
+            }
+            QProgressBar::chunk {
+                background-color: #779556;
+            }
+        """)
+
+    def style_button(self, button):
+
+        button.setMinimumHeight(38)
+
+        button.setStyleSheet("""
+            QPushButton {
+                background-color: #779556;
+                color: white;
+                border: none;
+                border-radius: 5px;
+                font-size: 13px;
+                font-weight: bold;
+                padding: 5px;
+            }
+            QPushButton:hover {
+                background-color: #8eaa6c;
+            }
+            QPushButton:disabled {
+                background-color: #444444;
+                color: #aaaaaa;
+            }
+        """)
+
+    # -----------------------------------------------------
+    # NORMAL CHESS GAME
+    # -----------------------------------------------------
 
     def human_move(self, move):
+
         if self.board.turn != chess.WHITE:
             return
 
@@ -616,7 +995,10 @@ class ProjectZero(QMainWindow):
         number = self.board.fullmove_number
 
         self.board.push(move)
-        self.history.addItem(f"{number}. {san}")
+
+        self.history.addItem(
+            f"{number}. {san}"
+        )
 
         self.refresh_board()
 
@@ -627,7 +1009,11 @@ class ProjectZero(QMainWindow):
         self.play_ai_turn()
 
     def play_ai_turn(self):
-        self.status.setText("Project Zero is thinking...")
+
+        self.status.setText(
+            "Project Zero is thinking..."
+        )
+
         QApplication.processEvents()
 
         ai_move = choose_ai_move(self.board)
@@ -640,7 +1026,10 @@ class ProjectZero(QMainWindow):
         san = self.board.san(ai_move)
 
         self.board.push(ai_move)
-        self.history.addItem(f"{number}... {san}")
+
+        self.history.addItem(
+            f"{number}... {san}"
+        )
 
         self.refresh_board()
 
@@ -653,6 +1042,7 @@ class ProjectZero(QMainWindow):
         self.chess_board.set_position(self.board)
 
     def finish_game(self):
+
         outcome = self.board.outcome(claim_draw=True)
 
         result = (
@@ -660,26 +1050,32 @@ class ProjectZero(QMainWindow):
             if outcome else self.board.result()
         )
 
-        self.status.setText(f"Game over — {result}")
+        self.status.setText(
+            f"Game over — {result}"
+        )
 
         if not self.game_saved:
             save_game(self.board, result)
             self.game_saved = True
 
     def new_game(self):
+
         self.board.reset()
         self.history.clear()
         self.game_saved = False
+
         self.status.setText("Your move — White")
+
         self.refresh_board()
 
     def undo_move(self):
+
         if not self.board.move_stack:
             return
 
-        # Undo the AI move and the human move together.
         if self.board.turn == chess.WHITE:
             self.board.pop()
+
             if self.board.move_stack:
                 self.board.pop()
         else:
@@ -688,7 +1084,9 @@ class ProjectZero(QMainWindow):
         self.history.clear()
 
         replay = chess.Board()
+
         for move in self.board.move_stack:
+
             number = replay.fullmove_number
             san = replay.san(move)
 
@@ -702,17 +1100,157 @@ class ProjectZero(QMainWindow):
 
         self.game_saved = False
         self.status.setText("Your move — White")
+
         self.refresh_board()
 
     def open_game_history(self):
+
         dialog = GameHistoryDialog(self)
         dialog.exec()
 
+    # -----------------------------------------------------
+    # ENGINE BATTLE CONTROLS
+    # -----------------------------------------------------
+
+    def start_battle(self):
+
+        if (
+            self.battle_worker is not None
+            and self.battle_worker.isRunning()
+        ):
+            return
+
+        max_games = self.max_games_input.value()
+        target_wins = self.target_wins_input.value()
+
+        thinking_time = self.thinking_time_input.currentData()
+
+        self.battle_progress.setMaximum(max_games)
+        self.battle_progress.setValue(0)
+
+        self.battle_stats.setText(
+            "Games: 0 | PZ wins: 0\n"
+            "Stockfish wins: 0 | Draws: 0"
+        )
+
+        self.battle_status.setText(
+            "Starting Engine Battle..."
+        )
+
+        self.start_battle_button.setEnabled(False)
+        self.stop_battle_button.setEnabled(True)
+
+        self.max_games_input.setEnabled(False)
+        self.target_wins_input.setEnabled(False)
+        self.thinking_time_input.setEnabled(False)
+
+        self.battle_worker = EngineBattleWorker(
+            max_games,
+            target_wins,
+            thinking_time
+        )
+
+        self.battle_worker.status_changed.connect(
+            self.update_battle_status
+        )
+
+        self.battle_worker.stats_changed.connect(
+            self.update_battle_stats
+        )
+
+        self.battle_worker.battle_done.connect(
+            self.battle_finished
+        )
+
+        self.battle_worker.error_occurred.connect(
+            self.battle_error
+        )
+
+        self.battle_worker.start()
+
+    def stop_battle(self):
+
+        if (
+            self.battle_worker is not None
+            and self.battle_worker.isRunning()
+        ):
+            self.battle_status.setText(
+                "Stopping battle safely..."
+            )
+
+            self.stop_battle_button.setEnabled(False)
+            self.battle_worker.stop()
+
+    def update_battle_status(self, message):
+        self.battle_status.setText(message)
+
+    def update_battle_stats(
+        self,
+        games,
+        pz_wins,
+        stockfish_wins,
+        draws,
+        max_games
+    ):
+
+        self.battle_progress.setMaximum(max_games)
+        self.battle_progress.setValue(games)
+
+        self.battle_stats.setText(
+            f"Games: {games} / {max_games}\n"
+            f"Project Zero wins: {pz_wins}\n"
+            f"Stockfish wins: {stockfish_wins}\n"
+            f"Draws: {draws}"
+        )
+
+    def battle_error(self, message):
+
+        self.battle_status.setText(
+            f"Engine Battle error: {message}"
+        )
+
+    def battle_finished(self, reason):
+
+        self.battle_status.setText(reason)
+
+        self.start_battle_button.setEnabled(True)
+        self.stop_battle_button.setEnabled(False)
+
+        self.max_games_input.setEnabled(True)
+        self.target_wins_input.setEnabled(True)
+        self.thinking_time_input.setEnabled(True)
+
+        if self.battle_worker is not None:
+            self.battle_worker.wait()
+
+    # -----------------------------------------------------
+    # SAFE SHUTDOWN
+    # -----------------------------------------------------
+
+    def closeEvent(self, event):
+
+        if (
+            self.battle_worker is not None
+            and self.battle_worker.isRunning()
+        ):
+            self.battle_worker.stop()
+
+            self.battle_worker.wait()
+
+        event.accept()
+
+
+# =========================================================
+# START PROJECT ZERO
+# =========================================================
 
 if __name__ == "__main__":
+
     app = QApplication(sys.argv)
 
     window = ProjectZero()
     window.show()
 
     sys.exit(app.exec())
+
+
