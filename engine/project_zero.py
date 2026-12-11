@@ -252,30 +252,34 @@ def print_board(board):
     print("You are White. Project Zero is Black.")
 
 
+
 def save_game(board, result):
-    games_folder = Path("games")
-    games_folder.mkdir(exist_ok=True)
+    """Save a Human vs Project Zero game."""
+    games_folder = Path("games") / "human"
+    games_folder.mkdir(parents=True, exist_ok=True)
 
     game = chess.pgn.Game()
     game.setup(chess.Board())
-    game.headers["Event"] = "Project Zero games"
+
+    game.headers["Event"] = "Human vs Project Zero"
     game.headers["White"] = "Human"
     game.headers["Black"] = "Project Zero"
     game.headers["Result"] = result
+    game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
 
     node = game
     for move in board.move_stack:
         node = node.add_variation(move)
 
-    filename = games_folder / (
-        f"game_{len(list(games_folder.glob('*.pgn'))) + 1:03d}.pgn"
-    )
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    filename = games_folder / f"human_{stamp}.pgn"
+
     with filename.open("w", encoding="utf-8") as file:
         print(game, file=file, end="\n\n")
+
     print(f"Game saved to: {filename}")
+    return filename
 
-
-def save_battle_game(board, result, project_zero_color, termination="Normal"):
     """Save one completed Project Zero vs Stockfish game as a PGN."""
     games_folder = Path("games")
     games_folder.mkdir(exist_ok=True)
