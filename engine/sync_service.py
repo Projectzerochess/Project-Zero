@@ -1,19 +1,20 @@
 
 """
 Project Zero - GitHub Sync Service
-Version: 0.2
+Version: 0.3
 
 Features:
 - Background GitHub syncing
 - Automatic retry every 5 minutes
 - Immediate sync when requested
-- Handles missing credentials gracefully
+- Graceful handling of missing credentials
+- GitHub module loaded only when needed
 - Does not block the chess GUI
+- GitHub is optional for standalone operation
 """
 
+import os
 import threading
-
-from github_sync import GitHubSync, GitHubSyncError
 
 
 class SyncService:
@@ -26,6 +27,8 @@ class SyncService:
 
         self.worker_thread = None
         self.syncer = None
+
+        self.missing_credentials_reported = False
 
     def start(self):
         if (
@@ -59,6 +62,13 @@ class SyncService:
         ):
             self.worker_thread.join(timeout=5)
 
+    def _credentials_available(self):
+        """Check whether GitHub syncing has been configured."""
+        token = os.environ.get("PZ_GITHUB_TOKEN")
+        repository = os.environ.get("PZ_GITHUB_REPO")
+
+        return bool(token and repository)
+
     def _run(self):
 
         while not self.stop_event.is_set():
@@ -69,14 +79,31 @@ class SyncService:
             if self.stop_event.is_set():
                 break
 
+            # GitHub is optional. Skip syncing if credentials
+            # have not been configured.
+            if not self._credentials_available():
+
+                if not self.missing_credentials_reported:
+                    print(
+                        "Project Zero: GitHub sync is disabled. "
+                        "Configure GitHub credentials to enable it."
+                    )
+
+                    self.missing_credentials_reported = True
+
+                self.syncer = None
+                continue
+
+            self.missing_credentials_reported = False
+
             try:
+                # Import GitHub support only when needed.
+                from github_sync import GitHubSync
+
                 print(
                     "Project Zero: Connecting to GitHub..."
                 )
 
-                # Connect only when a sync is requested.
-                # Missing credentials won't prevent the GUI
-                # from opening.
                 if self.syncer is None:
                     self.syncer = GitHubSync()
 
@@ -90,16 +117,9 @@ class SyncService:
                     "Project Zero: GitHub sync finished."
                 )
 
-            except GitHubSyncError as error:
-                self.syncer = None
-
-                print(
-                    f"Project Zero: GitHub sync failed: {error}"
-                )
-
             except Exception as error:
                 self.syncer = None
 
                 print(
-                    f"Project Zero: Unexpected sync error: {error}"
+                    f"Project Zero: GitHub sync failed: {error}"
                 )
