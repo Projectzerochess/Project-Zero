@@ -1,13 +1,14 @@
 
 """
 Project Zero - Model Manager
-Version: 0.3
+Version: 0.4
 
 Manages trained neural network models.
 
 Features:
 - Check candidate model status
 - Verify evaluation reports before approval
+- Verify candidate SHA-256 fingerprints
 - Validate neural network architecture
 - Require manual approval
 - Back up the previous approved model
@@ -24,6 +25,7 @@ Run from the project folder:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import shutil
@@ -97,7 +99,7 @@ def load_json(path):
 
 
 def save_json(path, data):
-    """Save JSON using a temporary file."""
+    """Save JSON safely using a temporary file."""
 
     temporary_path = path.with_suffix(
         path.suffix + ".tmp"
@@ -110,7 +112,11 @@ def save_json(path, data):
             encoding="utf-8"
         ) as file:
 
-            json.dump(data, file, indent=4)
+            json.dump(
+                data,
+                file,
+                indent=4
+            )
 
         temporary_path.replace(path)
 
@@ -120,7 +126,7 @@ def save_json(path, data):
 
 
 def load_checkpoint(path):
-    """Load a checkpoint using CPU."""
+    """Load a model checkpoint safely where supported."""
 
     try:
         return torch.load(
@@ -135,6 +141,47 @@ def load_checkpoint(path):
             path,
             map_location="cpu"
         )
+
+
+# --------------------------------------------------
+# SHA-256 FINGERPRINT
+# --------------------------------------------------
+
+def calculate_sha256(path):
+    """Calculate the SHA-256 fingerprint of a file."""
+
+    if not path.exists():
+        raise RuntimeError(
+            f"Cannot calculate fingerprint. File not found: {path}"
+        )
+
+    sha256 = hashlib.sha256()
+
+    with open(path, "rb") as file:
+
+        while True:
+
+            chunk = file.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+
+
+def verify_sha256(path, expected_hash):
+    """Check that a file matches an expected SHA-256 fingerprint."""
+
+    actual_hash = calculate_sha256(path)
+
+    if actual_hash.lower() != expected_hash.lower():
+        raise RuntimeError(
+            f"SHA-256 fingerprint mismatch: {path.name}"
+        )
+
+    return True
 
 
 # --------------------------------------------------
@@ -173,22 +220,17 @@ def validate_checkpoint(path):
             "Checkpoint has no valid model_state_dict."
         )
 
-    # Import the official architecture.
-    TRAINING_FOLDER = PROJECT_ROOT / "training"
+    # Import the official Project Zero architecture.
+    training_folder = PROJECT_ROOT / "training"
 
-    if str(PROJECT_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT))
-
-    if str(TRAINING_FOLDER) not in sys.path:
-        sys.path.insert(0, str(TRAINING_FOLDER))
+    if str(training_folder) not in sys.path:
+        sys.path.insert(0, str(training_folder))
 
     from model import create_model
 
     model = create_model()
 
     try:
-        # Strict validation checks every expected weight
-        # and rejects missing or unexpected parameters.
         model.load_state_dict(
             state_dict,
             strict=True
@@ -198,7 +240,7 @@ def validate_checkpoint(path):
         raise RuntimeError(
             "Model architecture validation failed: "
             f"{error}"
-        )
+        ) from error
 
     return checkpoint
 
@@ -217,7 +259,7 @@ def validate_manifest(path):
     except (OSError, json.JSONDecodeError) as error:
         raise RuntimeError(
             f"Could not read model manifest: {error}"
-        )
+        ) from error
 
     if not isinstance(manifest, dict):
         raise RuntimeError(
@@ -325,6 +367,7 @@ def verify_evaluation(evaluation_path):
     - No incomplete games.
     - Valid passing score.
     - Correct candidate model path.
+    - Matching SHA-256 candidate fingerprint.
     """
 
     if not evaluation_path.exists():
@@ -338,7 +381,7 @@ def verify_evaluation(evaluation_path):
     except (OSError, json.JSONDecodeError) as error:
         raise RuntimeError(
             f"Could not read evaluation report: {error}"
-        )
+        ) from error
 
     if not isinstance(report, dict):
         raise RuntimeError(
@@ -386,7 +429,15 @@ def verify_evaluation(evaluation_path):
             f"Incomplete games found: {incomplete}"
         )
 
-    if report.get("incomplete_game_count") != 0:
+    incomplete_count = report.get(
+        "incomplete_game_count"
+    )
+
+    if (
+        not isinstance(incomplete_count, int)
+        or isinstance(incomplete_count, bool)
+        or incomplete_count != 0
+    ):
         raise RuntimeError(
             "The evaluation report indicates incomplete games."
         )
@@ -432,6 +483,7 @@ def verify_evaluation(evaluation_path):
             "Candidate score is below the passing threshold."
         )
 
+    # Verify the candidate path recorded in the report.
     recorded_path = report.get("candidate_model")
 
     if not recorded_path:
@@ -447,6 +499,40 @@ def verify_evaluation(evaluation_path):
     if recorded.resolve() != CANDIDATE_MODEL.resolve():
         raise RuntimeError(
             "Evaluation report belongs to a different model."
+        )
+
+    # Verify the fingerprint algorithm.
+    if report.get("candidate_hash_algorithm") != "SHA-256":
+        raise RuntimeError(
+            "Evaluation report has no supported hash algorithm."
+        )
+
+    # Verify the recorded fingerprint format.
+    recorded_hash = report.get(
+        "candidate_model_sha256"
+    )
+
+    if (
+        not isinstance(recorded_hash, str)
+        or len(recorded_hash) != 64
+        or any(
+            character not in "0123456789abcdefABCDEF"
+            for character in recorded_hash
+        )
+    ):
+        raise RuntimeError(
+            "Evaluation report has an invalid candidate fingerprint."
+        )
+
+    # Compare the report against the current candidate file.
+    current_hash = calculate_sha256(
+        CANDIDATE_MODEL
+    )
+
+    if current_hash.lower() != recorded_hash.lower():
+        raise RuntimeError(
+            "Candidate model has changed since evaluation. "
+            "A new evaluation is required."
         )
 
     return report
@@ -525,19 +611,9 @@ def restore_previous_state(backup_path):
     """
     Restore the previous approved model and manifest.
 
-    Used if a replacement operation fails.
+    If there was no previous approved model, remove any
+    partially installed replacement files.
     """
-
-    if backup_path is None:
-        if APPROVED_MODEL.exists():
-            APPROVED_MODEL.unlink()
-
-        if APPROVED_MANIFEST.exists():
-            APPROVED_MANIFEST.unlink()
-
-        return
-
-    backup_manifest = backup_path.with_suffix(".json")
 
     temporary_model = APPROVED_FOLDER / (
         "project_zero_restore.tmp"
@@ -547,35 +623,56 @@ def restore_previous_state(backup_path):
         "approved_model_restore.json.tmp"
     )
 
-    shutil.copy2(
-        backup_path,
-        temporary_model
-    )
+    try:
 
-    temporary_model.replace(
-        APPROVED_MODEL
-    )
+        if backup_path is None:
 
-    if backup_manifest.exists():
+            if APPROVED_MODEL.exists():
+                APPROVED_MODEL.unlink()
+
+            if APPROVED_MANIFEST.exists():
+                APPROVED_MANIFEST.unlink()
+
+            return
+
+        if not backup_path.exists():
+            raise RuntimeError(
+                "The recovery backup could not be found."
+            )
 
         shutil.copy2(
-            backup_manifest,
-            temporary_manifest
+            backup_path,
+            temporary_model
         )
 
-        temporary_manifest.replace(
-            APPROVED_MANIFEST
+        temporary_model.replace(
+            APPROVED_MODEL
         )
 
-    elif APPROVED_MANIFEST.exists():
+        backup_manifest = backup_path.with_suffix(".json")
 
-        APPROVED_MANIFEST.unlink()
+        if backup_manifest.exists():
 
-    if temporary_model.exists():
-        temporary_model.unlink()
+            shutil.copy2(
+                backup_manifest,
+                temporary_manifest
+            )
 
-    if temporary_manifest.exists():
-        temporary_manifest.unlink()
+            temporary_manifest.replace(
+                APPROVED_MANIFEST
+            )
+
+        elif APPROVED_MANIFEST.exists():
+
+            APPROVED_MANIFEST.unlink()
+
+    finally:
+
+        if temporary_model.exists():
+            temporary_model.unlink()
+
+        if temporary_manifest.exists():
+            temporary_manifest.unlink()
 
 
 # --------------------------------------------------
@@ -611,15 +708,19 @@ def approve_candidate(evaluation_path):
     score = report["candidate_score_percentage"]
 
     print("Evaluation: PASSED")
+
     print(
         f"Games completed: {report['games_completed']}"
     )
+
     print(f"Candidate score: {score}%")
 
     print(
         "Minimum passing score:",
         f"{report['minimum_passing_score']}%"
     )
+
+    print("Candidate fingerprint: VERIFIED")
 
     print("\nIMPORTANT:")
     print("You are about to replace the approved model.")
@@ -638,6 +739,7 @@ def approve_candidate(evaluation_path):
         print("\nApproval cancelled.")
         return False
 
+    # Prepare the new manifest.
     manifest = {
         "project": "Project Zero",
 
@@ -651,6 +753,12 @@ def approve_candidate(evaluation_path):
         "candidate_model": str(
             CANDIDATE_MODEL.relative_to(PROJECT_ROOT)
         ),
+
+        "candidate_model_sha256": report[
+            "candidate_model_sha256"
+        ],
+
+        "candidate_hash_algorithm": "SHA-256",
 
         "approved_model": str(
             APPROVED_MODEL.relative_to(PROJECT_ROOT)
@@ -684,12 +792,24 @@ def approve_candidate(evaluation_path):
     )
 
     previous_backup = None
+    replacement_started = False
 
     try:
 
         # Prepare both new files first.
         shutil.copy2(
             CANDIDATE_MODEL,
+            temporary_model
+        )
+
+        # Verify the copied file is still the evaluated model.
+        verify_sha256(
+            temporary_model,
+            report["candidate_model_sha256"]
+        )
+
+        # Validate the copied model architecture too.
+        validate_checkpoint(
             temporary_model
         )
 
@@ -706,9 +826,13 @@ def approve_candidate(evaluation_path):
             )
 
         # Back up the previous approved model.
+        # If backup creation fails, the current approved
+        # model has not yet been replaced.
         previous_backup = backup_approved_model()
 
-        # Replace the model and manifest.
+        # From this point, a failed replacement needs recovery.
+        replacement_started = True
+
         temporary_model.replace(
             APPROVED_MODEL
         )
@@ -719,24 +843,33 @@ def approve_candidate(evaluation_path):
 
     except Exception as error:
 
-        print("\nApproval replacement failed.")
-        print("Attempting to restore the previous model...")
+        if replacement_started:
 
-        try:
-            restore_previous_state(
-                previous_backup
-            )
+            print("\nApproval replacement failed.")
+            print("Attempting to restore the previous model...")
 
-        except Exception as restore_error:
+            try:
+
+                restore_previous_state(
+                    previous_backup
+                )
+
+            except Exception as restore_error:
+
+                raise RuntimeError(
+                    "Approval failed and automatic restoration "
+                    f"also failed: {restore_error}. "
+                    "Do not delete the backup files."
+                ) from error
 
             raise RuntimeError(
-                "Approval failed and automatic restoration "
-                f"also failed: {restore_error}"
+                "Approval failed. The previous model "
+                f"was restored: {error}"
             ) from error
 
         raise RuntimeError(
-            f"Approval failed. Previous model restored: {error}"
-        )
+            f"Approval failed before replacement: {error}"
+        ) from error
 
     finally:
 
@@ -749,6 +882,7 @@ def approve_candidate(evaluation_path):
     print("\n================================")
     print(" MODEL APPROVED SUCCESSFULLY")
     print("================================")
+
     print("\nProject Zero now has a new approved model.\n")
 
     return True
@@ -831,6 +965,7 @@ def rollback_model(backup_name=None):
         return False
 
     previous_backup = None
+    replacement_started = False
 
     temporary_model = APPROVED_FOLDER / (
         "project_zero_approved.tmp"
@@ -882,8 +1017,10 @@ def rollback_model(backup_name=None):
                     indent=4
                 )
 
-        # Back up the current approved model.
+        # Back up the currently approved model.
         previous_backup = backup_approved_model()
+
+        replacement_started = True
 
         # Replace the approved files.
         temporary_model.replace(
@@ -896,24 +1033,33 @@ def rollback_model(backup_name=None):
 
     except Exception as error:
 
-        print("\nRollback failed.")
-        print("Attempting to restore the previous model...")
+        if replacement_started:
 
-        try:
-            restore_previous_state(
-                previous_backup
-            )
+            print("\nRollback failed.")
+            print("Attempting to restore the previous model...")
 
-        except Exception as restore_error:
+            try:
+
+                restore_previous_state(
+                    previous_backup
+                )
+
+            except Exception as restore_error:
+
+                raise RuntimeError(
+                    "Rollback failed and automatic restoration "
+                    f"also failed: {restore_error}. "
+                    "Do not delete the backup files."
+                ) from error
 
             raise RuntimeError(
-                "Rollback failed and automatic restoration "
-                f"also failed: {restore_error}"
+                "Rollback failed. The previous model "
+                f"was restored: {error}"
             ) from error
 
         raise RuntimeError(
-            f"Rollback failed. Previous model restored: {error}"
-        )
+            f"Rollback failed before replacement: {error}"
+        ) from error
 
     finally:
 
