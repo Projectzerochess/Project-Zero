@@ -1,7 +1,7 @@
 
 """
 Project Zero - Candidate Model Evaluation
-Version: 0.2
+Version: 0.3
 
 Evaluates a candidate neural network against the existing
 Project Zero minimax engine.
@@ -23,6 +23,7 @@ import torch
 
 from pathlib import Path
 from datetime import datetime, timezone
+
 
 from model import create_model
 from encoding import encode_board, move_to_index
@@ -75,6 +76,11 @@ def load_candidate(device):
         checkpoint = torch.load(
             CANDIDATE_FILE,
             map_location=device
+        )
+
+    if not isinstance(checkpoint, dict):
+        raise ValueError(
+            "Candidate checkpoint has an invalid format."
         )
 
     if "model_state_dict" not in checkpoint:
@@ -233,6 +239,22 @@ def evaluate_model(
 ):
     """Run the candidate model evaluation."""
 
+    if games < 2 or games % 2 != 0:
+        raise ValueError(
+            "The number of games must be even and at least 2 "
+            "so both colours are tested equally."
+        )
+
+    if search_depth < 1:
+        raise ValueError(
+            "Search depth must be at least 1."
+        )
+
+    if not 0 <= pass_score <= 100:
+        raise ValueError(
+            "Pass score must be between 0 and 100."
+        )
+
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -248,13 +270,14 @@ def evaluate_model(
     candidate_wins = 0
     engine_wins = 0
     draws = 0
-    incomplete_games = 0
+
+    incomplete_game_numbers = []
 
     game_results = []
 
     for game_number in range(1, games + 1):
 
-        # Alternate colours every game.
+        # Even game count guarantees equal colours.
         candidate_color = (
             chess.WHITE
             if game_number % 2 == 1
@@ -303,7 +326,7 @@ def evaluate_model(
             draws += 1
 
         else:
-            incomplete_games += 1
+            incomplete_game_numbers.append(game_number)
 
         print(
             f"Result: {result['result']} "
@@ -337,24 +360,28 @@ def evaluate_model(
         win_percentage = 0.0
         score_percentage = 0.0
 
-    # Passing is only a preliminary evaluation result.
+    # A candidate cannot pass with incomplete games.
     passed = (
         completed_games == games
+        and len(incomplete_game_numbers) == 0
         and score_percentage >= pass_score
     )
 
     if completed_games != games:
+
         evaluation_status = "INCOMPLETE"
 
     elif passed:
+
         evaluation_status = "PASSED - REVIEW REQUIRED"
 
     else:
+
         evaluation_status = "NOT PASSED"
 
     results = {
         "project": "Project Zero",
-        "evaluation_version": "0.2",
+        "evaluation_version": "0.3",
 
         "evaluated_at": datetime.now(
             timezone.utc
@@ -368,9 +395,23 @@ def evaluate_model(
 
         "opponent": "Existing Project Zero minimax engine",
 
+        "evaluation_method": {
+            "candidate": "Neural network policy selects the highest-scoring legal move",
+            "opponent": "Existing Project Zero minimax search",
+            "search_depth": search_depth,
+            "maximum_plies": MAX_PLIES,
+            "colour_balance": "Equal games as White and Black"
+        },
+
         "games_requested": games,
         "games_completed": completed_games,
-        "incomplete_games": incomplete_games,
+
+        # The approval manager can check this list directly.
+        "incomplete_games": incomplete_game_numbers,
+
+        "incomplete_game_count": len(
+            incomplete_game_numbers
+        ),
 
         "search_depth": search_depth,
         "maximum_plies": MAX_PLIES,
@@ -405,7 +446,7 @@ def evaluate_model(
 
     timestamp = datetime.now(
         timezone.utc
-    ).strftime("%Y%m%d_%H%M%S")
+    ).strftime("%Y%m%d_%H%M%S_%f")
 
     output_file = (
         RESULTS_FOLDER
@@ -422,7 +463,7 @@ def evaluate_model(
     print("Candidate wins:", candidate_wins)
     print("Current engine wins:", engine_wins)
     print("Draws:", draws)
-    print("Incomplete games:", incomplete_games)
+    print("Incomplete games:", len(incomplete_game_numbers))
 
     print(
         "Candidate win percentage:",
@@ -450,7 +491,8 @@ def main():
     parser.add_argument(
         "--games",
         type=int,
-        default=DEFAULT_GAMES
+        default=DEFAULT_GAMES,
+        help="Even number of evaluation games."
     )
 
     parser.add_argument(
@@ -468,8 +510,10 @@ def main():
 
     args = parser.parse_args()
 
-    if args.games < 2:
-        parser.error("Use at least two games.")
+    if args.games < 2 or args.games % 2 != 0:
+        parser.error(
+            "Use an even number of games, at least 2."
+        )
 
     if args.depth < 1:
         parser.error("Search depth must be at least 1.")
