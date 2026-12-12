@@ -1,8 +1,7 @@
 
-
 """
 Project Zero - Model Manager
-Version: 0.1
+Version: 0.2
 
 Manages trained neural network models.
 
@@ -13,6 +12,7 @@ Features:
 - Back up the previous approved model
 - Roll back to an earlier approved model
 - Track the currently approved model
+- Validate evaluation scores and incomplete games
 
 Run from the project folder:
 
@@ -24,6 +24,7 @@ Run from the project folder:
 
 import argparse
 import json
+import math
 import shutil
 import sys
 
@@ -140,6 +141,8 @@ def show_status():
                 "Approved at:",
                 information.get("approved_at", "Unknown")
             )
+        else:
+            print("Approved model manifest: MISSING OR INVALID")
     else:
         print("Approved model: NONE")
 
@@ -158,7 +161,8 @@ def verify_evaluation(evaluation_path):
     - Explicitly report a passing result.
     - Have completed all requested games.
     - Have no incomplete games.
-    - Refer to the current candidate model, if its path is recorded.
+    - Have a valid score meeting the minimum passing score.
+    - Refer to the current candidate model.
     """
 
     if not evaluation_path.exists():
@@ -173,13 +177,13 @@ def verify_evaluation(evaluation_path):
             f"Could not read evaluation report: {error}"
         )
 
-    # Accept the passing field names used by evaluation reports.
-    passed = report.get(
-        "evaluation_passed",
-        report.get("passed", report.get("passed_evaluation"))
-    )
+    if not isinstance(report, dict):
+        raise RuntimeError(
+            "Evaluation report has an invalid format."
+        )
 
-    if passed is not True:
+    # Require an explicit passing result.
+    if report.get("evaluation_passed") is not True:
         raise RuntimeError(
             "The evaluation report does not confirm a passing result."
         )
@@ -187,39 +191,94 @@ def verify_evaluation(evaluation_path):
     requested = report.get("games_requested")
     completed = report.get("games_completed")
 
-    if not isinstance(requested, int) or not isinstance(completed, int):
+    if (
+        not isinstance(requested, int)
+        or isinstance(requested, bool)
+        or not isinstance(completed, int)
+        or isinstance(completed, bool)
+    ):
         raise RuntimeError(
             "The evaluation report is missing valid game totals."
         )
 
-    if requested <= 0 or completed != requested:
+    if requested < 2 or requested % 2 != 0:
+        raise RuntimeError(
+            "The evaluation report does not contain a valid "
+            "even number of requested games."
+        )
+
+    if completed != requested:
         raise RuntimeError(
             f"Only {completed} of {requested} requested games completed."
         )
 
-    incomplete = report.get("incomplete_games", [])
+    # Version 0.3 stores incomplete game numbers as a list.
+    incomplete = report.get("incomplete_games")
 
-    if isinstance(incomplete, list) and incomplete:
+    if not isinstance(incomplete, list):
         raise RuntimeError(
-            "The evaluation report contains incomplete games."
+            "The evaluation report has an invalid incomplete_games list."
         )
 
-    # Check the candidate path if the report includes one.
-    recorded_path = report.get(
-        "candidate_model",
-        report.get("candidate_model_path")
-    )
+    if incomplete:
+        raise RuntimeError(
+            f"The evaluation report contains incomplete games: {incomplete}"
+        )
 
-    if recorded_path:
-        recorded = Path(recorded_path)
+    if report.get("incomplete_game_count") != 0:
+        raise RuntimeError(
+            "The evaluation report indicates incomplete games."
+        )
 
-        if not recorded.is_absolute():
-            recorded = PROJECT_ROOT / recorded
+    # Check that the candidate actually achieved its passing score.
+    score = report.get("candidate_score_percentage")
+    minimum_score = report.get("minimum_passing_score")
 
-        if recorded.resolve() != CANDIDATE_MODEL.resolve():
-            raise RuntimeError(
-                "This evaluation report belongs to a different model."
-            )
+    if (
+        not isinstance(score, (int, float))
+        or isinstance(score, bool)
+        or not math.isfinite(score)
+    ):
+        raise RuntimeError(
+            "The evaluation report has an invalid candidate score."
+        )
+
+    if (
+        not isinstance(minimum_score, (int, float))
+        or isinstance(minimum_score, bool)
+        or not math.isfinite(minimum_score)
+    ):
+        raise RuntimeError(
+            "The evaluation report has an invalid minimum passing score."
+        )
+
+    if not 0 <= score <= 100 or not 0 <= minimum_score <= 100:
+        raise RuntimeError(
+            "The evaluation score is outside the valid 0-100 range."
+        )
+
+    if score < minimum_score:
+        raise RuntimeError(
+            "The candidate score is below the minimum passing score."
+        )
+
+    # Check the candidate path recorded in the report.
+    recorded_path = report.get("candidate_model")
+
+    if not recorded_path:
+        raise RuntimeError(
+            "The evaluation report does not identify its candidate model."
+        )
+
+    recorded = Path(recorded_path)
+
+    if not recorded.is_absolute():
+        recorded = PROJECT_ROOT / recorded
+
+    if recorded.resolve() != CANDIDATE_MODEL.resolve():
+        raise RuntimeError(
+            "This evaluation report belongs to a different model."
+        )
 
     return report
 
@@ -308,14 +367,15 @@ def approve_candidate(evaluation_path):
 
     report = verify_evaluation(evaluation_path)
 
-    score = report.get(
-        "candidate_score_percent",
-        report.get("score_percent", "Not recorded")
-    )
+    score = report["candidate_score_percentage"]
 
     print("Evaluation: PASSED")
     print(f"Games completed: {report['games_completed']}")
-    print(f"Candidate score: {score}")
+    print(f"Candidate score: {score}%")
+    print(
+        "Minimum passing score:",
+        f"{report['minimum_passing_score']}%"
+    )
 
     print("\nIMPORTANT:")
     print("You are about to replace the approved model.")
@@ -333,38 +393,59 @@ def approve_candidate(evaluation_path):
         print("\nApproval cancelled.")
         return False
 
-    # Back up the previous approved model first.
-    backup_approved_model()
-
-    # Copy candidate to a temporary destination.
-    temporary_model = APPROVED_FOLDER / (
-        "project_zero_approved.tmp"
-    )
-
-    shutil.copy2(CANDIDATE_MODEL, temporary_model)
-
-    # Replace the approved model.
-    temporary_model.replace(APPROVED_MODEL)
-
+    # Prepare the new manifest before replacing the model.
     manifest = {
         "project": "Project Zero",
         "model_version": checkpoint.get(
             "model_version", "Unknown"
         ),
         "approved_at": datetime.now().isoformat(),
-        "candidate_model": str(CANDIDATE_MODEL.relative_to(
-            PROJECT_ROOT
-        )),
-        "approved_model": str(APPROVED_MODEL.relative_to(
-            PROJECT_ROOT
-        )),
+        "candidate_model": str(
+            CANDIDATE_MODEL.relative_to(PROJECT_ROOT)
+        ),
+        "approved_model": str(
+            APPROVED_MODEL.relative_to(PROJECT_ROOT)
+        ),
         "evaluation_report": str(evaluation_path),
         "evaluation_score": score,
+        "minimum_passing_score": report["minimum_passing_score"],
         "games_completed": report["games_completed"],
         "games_requested": report["games_requested"]
     }
 
-    save_json(APPROVED_MANIFEST, manifest)
+    temporary_model = APPROVED_FOLDER / (
+        "project_zero_approved.tmp"
+    )
+
+    temporary_manifest = APPROVED_FOLDER / (
+        "approved_model.json.tmp"
+    )
+
+    try:
+        # Prepare both replacement files first.
+        shutil.copy2(CANDIDATE_MODEL, temporary_model)
+
+        with open(
+            temporary_manifest,
+            "w",
+            encoding="utf-8"
+        ) as file:
+            json.dump(manifest, file, indent=4)
+
+        # Back up the existing approved model.
+        backup_approved_model()
+
+        # Replace the approved model and its manifest.
+        temporary_model.replace(APPROVED_MODEL)
+        temporary_manifest.replace(APPROVED_MANIFEST)
+
+    finally:
+        # Clean up temporary files if anything went wrong.
+        if temporary_model.exists():
+            temporary_model.unlink()
+
+        if temporary_manifest.exists():
+            temporary_manifest.unlink()
 
     print("\n================================")
     print(" MODEL APPROVED SUCCESSFULLY")
