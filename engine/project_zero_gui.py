@@ -1,7 +1,7 @@
 
 """
 Project Zero - Chess GUI
-Version: 0.7
+Version: 0.8
 
 Features:
 - Responsive 2D chessboard
@@ -15,6 +15,7 @@ Features:
 - Configurable battle limits and thinking time
 - Automatic background GitHub game syncing
 - Neural network status display
+- Automatic cross-platform Stockfish detection
 """
 
 import sys
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QListWidget,
     QDialog, QSizePolicy, QSpinBox,
     QComboBox, QProgressBar, QGroupBox,
-    QInputDialog
+    QInputDialog, QMessageBox
 )
 
 from project_zero import (
@@ -47,6 +48,7 @@ from project_zero import (
 )
 
 from sync_service import SyncService
+from stockfish_config import get_stockfish_path
 
 
 # =========================================================
@@ -1251,6 +1253,23 @@ class ProjectZero(QMainWindow):
         ):
             return
 
+        # Automatically locate Stockfish.
+        stockfish_path = get_stockfish_path()
+
+        if stockfish_path is None:
+            self.battle_status.setText(
+                "Stockfish was not found."
+            )
+
+            QMessageBox.warning(
+                self,
+                "Stockfish Not Found",
+                "Project Zero could not find Stockfish.\n\n"
+                "Please install Stockfish or configure "
+                "its location before starting an Engine Battle."
+            )
+            return
+
         max_games = self.max_games_input.value()
         target_wins = self.target_wins_input.value()
         thinking_time = self.thinking_time_input.currentData()
@@ -1263,7 +1282,9 @@ class ProjectZero(QMainWindow):
             "Stockfish wins: 0 | Draws: 0"
         )
 
-        self.battle_status.setText("Starting Engine Battle...")
+        self.battle_status.setText(
+            f"Stockfish found: {stockfish_path}"
+        )
 
         self.start_battle_button.setEnabled(False)
         self.stop_battle_button.setEnabled(True)
@@ -1275,7 +1296,8 @@ class ProjectZero(QMainWindow):
         self.battle_worker = EngineBattleWorker(
             max_games,
             target_wins,
-            thinking_time
+            thinking_time,
+            stockfish_path
         )
 
         self.battle_worker.status_changed.connect(
@@ -1395,4 +1417,3 @@ if __name__ == "__main__":
     window.show()
 
     sys.exit(app.exec())
-    
