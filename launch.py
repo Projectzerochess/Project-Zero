@@ -1,7 +1,7 @@
 
 """
 Project Zero - Universal Launcher
-Version: 0.2
+Version: 0.3
 
 Features:
 - Cross-platform launcher
@@ -11,7 +11,8 @@ Features:
 - Automatically installs missing core dependencies
 - Offers optional PyTorch installation
 - Checks dependencies after installation
-- Provides helpful installation errors
+- Detects Stockfish automatically
+- Offers Stockfish installation when missing
 - Starts the graphical chess interface
 """
 
@@ -30,9 +31,7 @@ from pathlib import Path
 # =========================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-
 ENGINE_FOLDER = PROJECT_ROOT / "engine"
-
 GUI_FILE = ENGINE_FOLDER / "project_zero_gui.py"
 
 
@@ -40,13 +39,11 @@ GUI_FILE = ENGINE_FOLDER / "project_zero_gui.py"
 # DEPENDENCIES
 # =========================================================
 
-# Required to launch the graphical chess application.
 REQUIRED_MODULES = {
     "chess": "python-chess",
     "PySide6": "PySide6",
 }
 
-# Useful for neural network and training features.
 OPTIONAL_MODULES = {
     "numpy": "numpy",
     "torch": "torch",
@@ -90,6 +87,7 @@ def install_packages(packages):
     print("\nProject Zero: Installing missing dependencies...")
 
     for package in packages:
+
         print(f"\nInstalling {package}...")
 
         command = [
@@ -101,11 +99,12 @@ def install_packages(packages):
         ]
 
         try:
-            subprocess.check_call(command)
 
+            subprocess.check_call(command)
             print(f"Successfully installed {package}.")
 
         except subprocess.CalledProcessError:
+
             print(f"\nCould not install {package}.")
             return False
 
@@ -119,6 +118,7 @@ def install_core_dependencies():
     missing = check_missing(REQUIRED_MODULES)
 
     if not missing:
+
         print("All required dependencies are installed.")
         return True
 
@@ -135,10 +135,10 @@ def install_core_dependencies():
     if not install_packages(packages):
         return False
 
-    # Check again after installation.
     remaining = check_missing(REQUIRED_MODULES)
 
     if remaining:
+
         print("\nSome required dependencies are still missing.")
 
         for module, package in remaining:
@@ -162,6 +162,7 @@ def install_optional_dependencies():
     missing = check_missing(OPTIONAL_MODULES)
 
     if not missing:
+
         print("All optional dependencies are installed.")
         return
 
@@ -175,8 +176,8 @@ def install_optional_dependencies():
         "and training features."
     )
 
-    # Do not attempt interactive prompts without a terminal.
     if not sys.stdin.isatty():
+
         print("Skipping optional installation in non-interactive mode.")
         return
 
@@ -185,21 +186,17 @@ def install_optional_dependencies():
     ).strip().lower()
 
     if choice not in ("y", "yes"):
+
         print("Optional installation skipped.")
         return
 
     for module, package in missing:
 
         if module == "torch":
+
             print(
                 "\nPyTorch installation can depend on your "
                 "operating system and processor."
-            )
-
-            print(
-                "On Raspberry Pi, use a compatible PyTorch "
-                "installation rather than assuming a standard "
-                "package is available."
             )
 
             if platform.machine().lower() in (
@@ -207,6 +204,7 @@ def install_optional_dependencies():
                 "arm64",
                 "armv7l"
             ):
+
                 print("Detected an ARM-based system.")
                 print("Skipping automatic PyTorch installation.")
                 continue
@@ -217,35 +215,65 @@ def install_optional_dependencies():
 
 
 # =========================================================
-# STOCKFISH INFORMATION
+# STOCKFISH INSTALLATION
 # =========================================================
 
-def show_stockfish_information():
+def setup_stockfish():
 
     print("\nProject Zero: Checking Stockfish...")
 
     try:
-        if str(ENGINE_FOLDER) not in sys.path:
-            sys.path.insert(0, str(ENGINE_FOLDER))
 
-        from stockfish_config import get_stockfish_path
+        from stockfish_config import (
+            get_stockfish_path,
+            install_stockfish_interactive
+        )
 
         stockfish_path = get_stockfish_path()
 
         if stockfish_path:
-            print("Stockfish found:")
+
+            print("\nStockfish found:")
             print(stockfish_path)
 
-        else:
-            print("Stockfish was not found.")
-            print(
-                "You can still play against Project Zero. "
-                "Engine Battle requires Stockfish."
-            )
+            return True
+
+        print("\nStockfish is not currently installed.")
+
+        # The installation assistant asks permission
+        # before attempting an installation.
+        install_stockfish_interactive()
+
+        # Check again after the installation attempt.
+        stockfish_path = get_stockfish_path()
+
+        if stockfish_path:
+
+            print("\nStockfish is ready:")
+            print(stockfish_path)
+
+            return True
+
+        print("\nStockfish is still unavailable.")
+
+        print(
+            "Project Zero can still launch, but "
+            "Engine Battle requires Stockfish."
+        )
+
+        return False
 
     except Exception as error:
-        print("Stockfish detection could not run.")
+
+        print("\nStockfish detection could not complete.")
         print(f"Details: {error}")
+
+        print(
+            "Project Zero will continue without "
+            "Stockfish."
+        )
+
+        return False
 
 
 # =========================================================
@@ -275,19 +303,24 @@ def launch_project_zero():
     if str(ENGINE_FOLDER) not in sys.path:
         sys.path.insert(0, str(ENGINE_FOLDER))
 
-    # Make the project root the working directory.
+    # Set project root as working directory.
     os.chdir(PROJECT_ROOT)
 
-    # Install required packages when missing.
+    # Install required Python dependencies.
     if not install_core_dependencies():
-        print("\nProject Zero cannot continue without its required packages.")
+
+        print(
+            "\nProject Zero cannot continue without "
+            "its required packages."
+        )
+
         return False
 
-    # Optional packages are handled separately.
+    # Offer optional neural network dependencies.
     install_optional_dependencies()
 
-    # Check Stockfish without making it mandatory.
-    show_stockfish_information()
+    # Detect or offer to install Stockfish.
+    setup_stockfish()
 
     print("\nProject Zero is launching...")
 
