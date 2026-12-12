@@ -1,14 +1,16 @@
 
 """
 Project Zero - Universal Launcher
-Version: 0.1
+Version: 0.2
 
 Features:
 - Cross-platform launcher
 - Supports Windows, macOS and Linux
 - Locates the Project Zero installation folder
 - Uses the active Python interpreter
-- Checks important dependencies
+- Automatically installs missing core dependencies
+- Offers optional PyTorch installation
+- Checks dependencies after installation
 - Provides helpful installation errors
 - Starts the graphical chess interface
 """
@@ -17,6 +19,8 @@ import sys
 import os
 import runpy
 import importlib.util
+import subprocess
+import platform
 
 from pathlib import Path
 
@@ -33,53 +37,215 @@ GUI_FILE = ENGINE_FOLDER / "project_zero_gui.py"
 
 
 # =========================================================
-# DEPENDENCY CHECK
+# DEPENDENCIES
 # =========================================================
 
+# Required to launch the graphical chess application.
 REQUIRED_MODULES = {
     "chess": "python-chess",
     "PySide6": "PySide6",
+}
+
+# Useful for neural network and training features.
+OPTIONAL_MODULES = {
     "numpy": "numpy",
-    "torch": "torch"
+    "torch": "torch",
 }
 
 
-def check_dependencies():
+# =========================================================
+# DEPENDENCY CHECKING
+# =========================================================
+
+def module_installed(module):
+
+    try:
+        return importlib.util.find_spec(module) is not None
+
+    except (ImportError, ValueError, ModuleNotFoundError):
+        return False
+
+
+def check_missing(modules):
 
     missing = []
 
-    print("Project Zero: Checking dependencies...")
+    for module, package in modules.items():
 
-    for module, package in REQUIRED_MODULES.items():
+        if not module_installed(module):
+            missing.append((module, package))
 
-        if importlib.util.find_spec(module) is None:
-            missing.append(package)
+    return missing
 
-    if missing:
 
-        print("\nProject Zero could not start.")
-        print("The following dependencies are missing:\n")
+# =========================================================
+# AUTOMATIC INSTALLATION
+# =========================================================
 
-        for package in missing:
+def install_packages(packages):
+
+    if not packages:
+        return True
+
+    print("\nProject Zero: Installing missing dependencies...")
+
+    for package in packages:
+        print(f"\nInstalling {package}...")
+
+        command = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            package
+        ]
+
+        try:
+            subprocess.check_call(command)
+
+            print(f"Successfully installed {package}.")
+
+        except subprocess.CalledProcessError:
+            print(f"\nCould not install {package}.")
+            return False
+
+    return True
+
+
+def install_core_dependencies():
+
+    print("\nProject Zero: Checking required dependencies...")
+
+    missing = check_missing(REQUIRED_MODULES)
+
+    if not missing:
+        print("All required dependencies are installed.")
+        return True
+
+    packages = [
+        package
+        for module, package in missing
+    ]
+
+    print("\nMissing required dependencies:")
+
+    for package in packages:
+        print(f" - {package}")
+
+    if not install_packages(packages):
+        return False
+
+    # Check again after installation.
+    remaining = check_missing(REQUIRED_MODULES)
+
+    if remaining:
+        print("\nSome required dependencies are still missing.")
+
+        for module, package in remaining:
             print(f" - {package}")
-
-        print("\nInstall them using:")
-
-        print(
-            f'"{sys.executable}" -m pip install '
-            + " ".join(missing)
-        )
-
-        print(
-            "\nIf you are using a Raspberry Pi, "
-            "check the PyTorch installation instructions."
-        )
 
         return False
 
-    print("Project Zero: Dependencies found.")
+    print("\nAll required dependencies are ready.")
 
     return True
+
+
+# =========================================================
+# OPTIONAL DEPENDENCIES
+# =========================================================
+
+def install_optional_dependencies():
+
+    print("\nProject Zero: Checking optional dependencies...")
+
+    missing = check_missing(OPTIONAL_MODULES)
+
+    if not missing:
+        print("All optional dependencies are installed.")
+        return
+
+    print("\nSome optional features may need additional packages:")
+
+    for module, package in missing:
+        print(f" - {package}")
+
+    print(
+        "\nThese packages are used for neural network "
+        "and training features."
+    )
+
+    # Do not attempt interactive prompts without a terminal.
+    if not sys.stdin.isatty():
+        print("Skipping optional installation in non-interactive mode.")
+        return
+
+    choice = input(
+        "\nWould you like to install the optional packages now? (y/n): "
+    ).strip().lower()
+
+    if choice not in ("y", "yes"):
+        print("Optional installation skipped.")
+        return
+
+    for module, package in missing:
+
+        if module == "torch":
+            print(
+                "\nPyTorch installation can depend on your "
+                "operating system and processor."
+            )
+
+            print(
+                "On Raspberry Pi, use a compatible PyTorch "
+                "installation rather than assuming a standard "
+                "package is available."
+            )
+
+            if platform.machine().lower() in (
+                "aarch64",
+                "arm64",
+                "armv7l"
+            ):
+                print("Detected an ARM-based system.")
+                print("Skipping automatic PyTorch installation.")
+                continue
+
+        install_packages([package])
+
+    print("\nOptional dependency check complete.")
+
+
+# =========================================================
+# STOCKFISH INFORMATION
+# =========================================================
+
+def show_stockfish_information():
+
+    print("\nProject Zero: Checking Stockfish...")
+
+    try:
+        if str(ENGINE_FOLDER) not in sys.path:
+            sys.path.insert(0, str(ENGINE_FOLDER))
+
+        from stockfish_config import get_stockfish_path
+
+        stockfish_path = get_stockfish_path()
+
+        if stockfish_path:
+            print("Stockfish found:")
+            print(stockfish_path)
+
+        else:
+            print("Stockfish was not found.")
+            print(
+                "You can still play against Project Zero. "
+                "Engine Battle requires Stockfish."
+            )
+
+    except Exception as error:
+        print("Stockfish detection could not run.")
+        print(f"Details: {error}")
 
 
 # =========================================================
@@ -93,16 +259,13 @@ def launch_project_zero():
     print("   From Zero. Beyond Limits.")
     print("================================")
 
-    print("\nStarting Project Zero...")
+    print("\nStarting Project Zero setup...")
 
     if not GUI_FILE.exists():
 
         print("\nERROR: Chess GUI could not be found.")
         print(f"Expected location: {GUI_FILE}")
 
-        return False
-
-    if not check_dependencies():
         return False
 
     # Make project folders importable.
@@ -115,7 +278,18 @@ def launch_project_zero():
     # Make the project root the working directory.
     os.chdir(PROJECT_ROOT)
 
-    print("\nProject Zero is launching.")
+    # Install required packages when missing.
+    if not install_core_dependencies():
+        print("\nProject Zero cannot continue without its required packages.")
+        return False
+
+    # Optional packages are handled separately.
+    install_optional_dependencies()
+
+    # Check Stockfish without making it mandatory.
+    show_stockfish_information()
+
+    print("\nProject Zero is launching...")
 
     try:
 
@@ -132,8 +306,8 @@ def launch_project_zero():
         print(f"Missing module: {error.name}")
 
         print(
-            "\nCheck that the virtual environment is activated "
-            "and all dependencies are installed."
+            "\nCheck the installation instructions "
+            "for the missing component."
         )
 
         return False
