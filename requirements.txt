@@ -1,1 +1,5 @@
+
 python-chess
+numpy
+torch
+PySide6
