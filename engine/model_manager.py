@@ -1,18 +1,19 @@
 
 """
 Project Zero - Model Manager
-Version: 0.2
+Version: 0.3
 
 Manages trained neural network models.
 
 Features:
 - Check candidate model status
 - Verify evaluation reports before approval
+- Validate neural network architecture
 - Require manual approval
 - Back up the previous approved model
-- Roll back to an earlier approved model
+- Validate backups before rollback
+- Restore the previous model if replacement fails
 - Track the currently approved model
-- Validate evaluation scores and incomplete games
 
 Run from the project folder:
 
@@ -43,11 +44,18 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CANDIDATE_FOLDER = PROJECT_ROOT / "models" / "candidate"
 APPROVED_FOLDER = PROJECT_ROOT / "models" / "approved"
 BACKUP_FOLDER = PROJECT_ROOT / "models" / "backups"
-ANALYSIS_FOLDER = PROJECT_ROOT / "training" / "analysis"
 
-CANDIDATE_MODEL = CANDIDATE_FOLDER / "project_zero_candidate.pt"
-APPROVED_MODEL = APPROVED_FOLDER / "project_zero_approved.pt"
-APPROVED_MANIFEST = APPROVED_FOLDER / "approved_model.json"
+CANDIDATE_MODEL = (
+    CANDIDATE_FOLDER / "project_zero_candidate.pt"
+)
+
+APPROVED_MODEL = (
+    APPROVED_FOLDER / "project_zero_approved.pt"
+)
+
+APPROVED_MANIFEST = (
+    APPROVED_FOLDER / "approved_model.json"
+)
 
 
 # --------------------------------------------------
@@ -56,43 +64,172 @@ APPROVED_MANIFEST = APPROVED_FOLDER / "approved_model.json"
 
 def timestamp():
     """Return a timestamp suitable for filenames."""
-    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    return datetime.now().strftime(
+        "%Y%m%d_%H%M%S_%f"
+    )
 
 
 def ensure_folders():
     """Create model folders if they do not exist."""
-    CANDIDATE_FOLDER.mkdir(parents=True, exist_ok=True)
-    APPROVED_FOLDER.mkdir(parents=True, exist_ok=True)
-    BACKUP_FOLDER.mkdir(parents=True, exist_ok=True)
+
+    CANDIDATE_FOLDER.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    APPROVED_FOLDER.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    BACKUP_FOLDER.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
 
 def load_json(path):
     """Load a JSON file."""
+
     with open(path, "r", encoding="utf-8") as file:
         return json.load(file)
 
 
 def save_json(path, data):
-    """Save JSON safely using a temporary file."""
-    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    """Save JSON using a temporary file."""
 
-    with open(temporary_path, "w", encoding="utf-8") as file:
-        json.dump(data, file, indent=4)
+    temporary_path = path.with_suffix(
+        path.suffix + ".tmp"
+    )
 
-    temporary_path.replace(path)
+    try:
+        with open(
+            temporary_path,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            json.dump(data, file, indent=4)
+
+        temporary_path.replace(path)
+
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
 
 
 def load_checkpoint(path):
-    """Load a model checkpoint safely where supported."""
+    """Load a checkpoint using CPU."""
+
     try:
         return torch.load(
             path,
             map_location="cpu",
             weights_only=True
         )
+
     except TypeError:
         # Compatibility with older PyTorch versions.
-        return torch.load(path, map_location="cpu")
+        return torch.load(
+            path,
+            map_location="cpu"
+        )
+
+
+# --------------------------------------------------
+# MODEL VALIDATION
+# --------------------------------------------------
+
+def validate_checkpoint(path):
+    """
+    Validate a model checkpoint.
+
+    Checks:
+    - The checkpoint exists.
+    - The checkpoint has a valid dictionary format.
+    - A model state dictionary exists.
+    - The weights match Project Zero's architecture.
+    """
+
+    if not path.exists():
+        raise RuntimeError(
+            f"Model file not found: {path}"
+        )
+
+    checkpoint = load_checkpoint(path)
+
+    if not isinstance(checkpoint, dict):
+        raise RuntimeError(
+            "Checkpoint has an invalid format."
+        )
+
+    state_dict = checkpoint.get(
+        "model_state_dict"
+    )
+
+    if not isinstance(state_dict, dict):
+        raise RuntimeError(
+            "Checkpoint has no valid model_state_dict."
+        )
+
+    # Import the official architecture.
+    TRAINING_FOLDER = PROJECT_ROOT / "training"
+
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+
+    if str(TRAINING_FOLDER) not in sys.path:
+        sys.path.insert(0, str(TRAINING_FOLDER))
+
+    from model import create_model
+
+    model = create_model()
+
+    try:
+        # Strict validation checks every expected weight
+        # and rejects missing or unexpected parameters.
+        model.load_state_dict(
+            state_dict,
+            strict=True
+        )
+
+    except RuntimeError as error:
+        raise RuntimeError(
+            "Model architecture validation failed: "
+            f"{error}"
+        )
+
+    return checkpoint
+
+
+def validate_manifest(path):
+    """Validate a model manifest."""
+
+    if not path.exists():
+        raise RuntimeError(
+            f"Model manifest not found: {path}"
+        )
+
+    try:
+        manifest = load_json(path)
+
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Could not read model manifest: {error}"
+        )
+
+    if not isinstance(manifest, dict):
+        raise RuntimeError(
+            "Model manifest has an invalid format."
+        )
+
+    if manifest.get("project") != "Project Zero":
+        raise RuntimeError(
+            "Model manifest belongs to another project."
+        )
+
+    return manifest
 
 
 # --------------------------------------------------
@@ -101,17 +238,22 @@ def load_checkpoint(path):
 
 def get_approved_information():
     """Read information about the approved model."""
+
     if not APPROVED_MANIFEST.exists():
         return None
 
     try:
-        return load_json(APPROVED_MANIFEST)
-    except (OSError, json.JSONDecodeError):
+        return validate_manifest(
+            APPROVED_MANIFEST
+        )
+
+    except RuntimeError:
         return None
 
 
 def show_status():
     """Display the current model status."""
+
     ensure_folders()
 
     print("\n================================")
@@ -119,31 +261,50 @@ def show_status():
     print("================================\n")
 
     if CANDIDATE_MODEL.exists():
+
         print("Candidate model: FOUND")
         print(f"Location: {CANDIDATE_MODEL}")
+
     else:
+
         print("Candidate model: NOT FOUND")
 
     print()
 
     if APPROVED_MODEL.exists():
+
         print("Approved model: FOUND")
         print(f"Location: {APPROVED_MODEL}")
 
         information = get_approved_information()
 
         if information:
+
             print(
                 "Model version:",
-                information.get("model_version", "Unknown")
+                information.get(
+                    "model_version",
+                    "Unknown"
+                )
             )
+
             print(
                 "Approved at:",
-                information.get("approved_at", "Unknown")
+                information.get(
+                    "approved_at",
+                    "Unknown"
+                )
             )
+
         else:
-            print("Approved model manifest: MISSING OR INVALID")
+
+            print(
+                "Approved model manifest: "
+                "MISSING OR INVALID"
+            )
+
     else:
+
         print("Approved model: NONE")
 
     print("\n================================\n")
@@ -155,14 +316,15 @@ def show_status():
 
 def verify_evaluation(evaluation_path):
     """
-    Check that an evaluation report exists and passed.
+    Verify that an evaluation report is valid.
 
-    The evaluation must:
-    - Explicitly report a passing result.
-    - Have completed all requested games.
-    - Have no incomplete games.
-    - Have a valid score meeting the minimum passing score.
-    - Refer to the current candidate model.
+    Requires:
+    - Explicit passing result.
+    - Even number of requested games.
+    - All games completed.
+    - No incomplete games.
+    - Valid passing score.
+    - Correct candidate model path.
     """
 
     if not evaluation_path.exists():
@@ -172,6 +334,7 @@ def verify_evaluation(evaluation_path):
 
     try:
         report = load_json(evaluation_path)
+
     except (OSError, json.JSONDecodeError) as error:
         raise RuntimeError(
             f"Could not read evaluation report: {error}"
@@ -182,7 +345,6 @@ def verify_evaluation(evaluation_path):
             "Evaluation report has an invalid format."
         )
 
-    # Require an explicit passing result.
     if report.get("evaluation_passed") is not True:
         raise RuntimeError(
             "The evaluation report does not confirm a passing result."
@@ -198,31 +360,30 @@ def verify_evaluation(evaluation_path):
         or isinstance(completed, bool)
     ):
         raise RuntimeError(
-            "The evaluation report is missing valid game totals."
+            "The evaluation report has invalid game totals."
         )
 
     if requested < 2 or requested % 2 != 0:
         raise RuntimeError(
-            "The evaluation report does not contain a valid "
-            "even number of requested games."
+            "The evaluation must contain an even number "
+            "of requested games."
         )
 
     if completed != requested:
         raise RuntimeError(
-            f"Only {completed} of {requested} requested games completed."
+            f"Only {completed} of {requested} games completed."
         )
 
-    # Version 0.3 stores incomplete game numbers as a list.
     incomplete = report.get("incomplete_games")
 
     if not isinstance(incomplete, list):
         raise RuntimeError(
-            "The evaluation report has an invalid incomplete_games list."
+            "The incomplete_games field is invalid."
         )
 
     if incomplete:
         raise RuntimeError(
-            f"The evaluation report contains incomplete games: {incomplete}"
+            f"Incomplete games found: {incomplete}"
         )
 
     if report.get("incomplete_game_count") != 0:
@@ -230,9 +391,13 @@ def verify_evaluation(evaluation_path):
             "The evaluation report indicates incomplete games."
         )
 
-    # Check that the candidate actually achieved its passing score.
-    score = report.get("candidate_score_percentage")
-    minimum_score = report.get("minimum_passing_score")
+    score = report.get(
+        "candidate_score_percentage"
+    )
+
+    minimum_score = report.get(
+        "minimum_passing_score"
+    )
 
     if (
         not isinstance(score, (int, float))
@@ -240,7 +405,7 @@ def verify_evaluation(evaluation_path):
         or not math.isfinite(score)
     ):
         raise RuntimeError(
-            "The evaluation report has an invalid candidate score."
+            "Candidate score is invalid."
         )
 
     if (
@@ -249,25 +414,29 @@ def verify_evaluation(evaluation_path):
         or not math.isfinite(minimum_score)
     ):
         raise RuntimeError(
-            "The evaluation report has an invalid minimum passing score."
+            "Minimum passing score is invalid."
         )
 
-    if not 0 <= score <= 100 or not 0 <= minimum_score <= 100:
+    if not 0 <= score <= 100:
         raise RuntimeError(
-            "The evaluation score is outside the valid 0-100 range."
+            "Candidate score is outside the 0-100 range."
+        )
+
+    if not 0 <= minimum_score <= 100:
+        raise RuntimeError(
+            "Minimum passing score is outside the 0-100 range."
         )
 
     if score < minimum_score:
         raise RuntimeError(
-            "The candidate score is below the minimum passing score."
+            "Candidate score is below the passing threshold."
         )
 
-    # Check the candidate path recorded in the report.
     recorded_path = report.get("candidate_model")
 
     if not recorded_path:
         raise RuntimeError(
-            "The evaluation report does not identify its candidate model."
+            "Evaluation report does not identify its candidate model."
         )
 
     recorded = Path(recorded_path)
@@ -277,7 +446,7 @@ def verify_evaluation(evaluation_path):
 
     if recorded.resolve() != CANDIDATE_MODEL.resolve():
         raise RuntimeError(
-            "This evaluation report belongs to a different model."
+            "Evaluation report belongs to a different model."
         )
 
     return report
@@ -288,7 +457,8 @@ def verify_evaluation(evaluation_path):
 # --------------------------------------------------
 
 def backup_approved_model():
-    """Back up the current approved model before replacing it."""
+    """Back up the approved model and its manifest."""
+
     if not APPROVED_MODEL.exists():
         return None
 
@@ -298,23 +468,36 @@ def backup_approved_model():
 
     backup_path = BACKUP_FOLDER / backup_name
 
-    shutil.copy2(APPROVED_MODEL, backup_path)
+    shutil.copy2(
+        APPROVED_MODEL,
+        backup_path
+    )
 
-    print(f"Previous approved model backed up: {backup_name}")
+    print(
+        f"Previous approved model backed up: {backup_name}"
+    )
 
     if APPROVED_MANIFEST.exists():
+
         manifest_backup = backup_path.with_suffix(".json")
-        shutil.copy2(APPROVED_MANIFEST, manifest_backup)
+
+        shutil.copy2(
+            APPROVED_MANIFEST,
+            manifest_backup
+        )
 
     return backup_path
 
 
 def list_backups():
     """Display available model backups."""
+
     ensure_folders()
 
     backups = sorted(
-        BACKUP_FOLDER.glob("project_zero_approved_*.pt"),
+        BACKUP_FOLDER.glob(
+            "project_zero_approved_*.pt"
+        ),
         reverse=True
     )
 
@@ -323,12 +506,76 @@ def list_backups():
     print("================================\n")
 
     if not backups:
+
         print("No model backups found.")
+
     else:
-        for index, backup in enumerate(backups, start=1):
+
+        for index, backup in enumerate(
+            backups,
+            start=1
+        ):
+
             print(f"{index}. {backup.name}")
 
     print("\n================================\n")
+
+
+def restore_previous_state(backup_path):
+    """
+    Restore the previous approved model and manifest.
+
+    Used if a replacement operation fails.
+    """
+
+    if backup_path is None:
+        if APPROVED_MODEL.exists():
+            APPROVED_MODEL.unlink()
+
+        if APPROVED_MANIFEST.exists():
+            APPROVED_MANIFEST.unlink()
+
+        return
+
+    backup_manifest = backup_path.with_suffix(".json")
+
+    temporary_model = APPROVED_FOLDER / (
+        "project_zero_restore.tmp"
+    )
+
+    temporary_manifest = APPROVED_FOLDER / (
+        "approved_model_restore.json.tmp"
+    )
+
+    shutil.copy2(
+        backup_path,
+        temporary_model
+    )
+
+    temporary_model.replace(
+        APPROVED_MODEL
+    )
+
+    if backup_manifest.exists():
+
+        shutil.copy2(
+            backup_manifest,
+            temporary_manifest
+        )
+
+        temporary_manifest.replace(
+            APPROVED_MANIFEST
+        )
+
+    elif APPROVED_MANIFEST.exists():
+
+        APPROVED_MANIFEST.unlink()
+
+    if temporary_model.exists():
+        temporary_model.unlink()
+
+    if temporary_manifest.exists():
+        temporary_manifest.unlink()
 
 
 # --------------------------------------------------
@@ -337,41 +584,38 @@ def list_backups():
 
 def approve_candidate(evaluation_path):
     """
-    Approve a candidate model after successful evaluation
+    Approve a candidate model after evaluation
     and explicit user confirmation.
     """
+
     ensure_folders()
 
     print("\n================================")
     print(" PROJECT ZERO - MODEL APPROVAL")
     print("================================\n")
 
-    if not CANDIDATE_MODEL.exists():
-        raise RuntimeError("No candidate model was found.")
+    print("Validating candidate model...")
 
-    print("Checking candidate checkpoint...")
-
-    checkpoint = load_checkpoint(CANDIDATE_MODEL)
-
-    if not isinstance(checkpoint, dict):
-        raise RuntimeError("Invalid candidate checkpoint.")
-
-    if "model_state_dict" not in checkpoint:
-        raise RuntimeError(
-            "Candidate checkpoint has no model_state_dict."
-        )
+    checkpoint = validate_checkpoint(
+        CANDIDATE_MODEL
+    )
 
     print("Candidate checkpoint is valid.")
 
     print("\nChecking evaluation report...")
 
-    report = verify_evaluation(evaluation_path)
+    report = verify_evaluation(
+        evaluation_path
+    )
 
     score = report["candidate_score_percentage"]
 
     print("Evaluation: PASSED")
-    print(f"Games completed: {report['games_completed']}")
+    print(
+        f"Games completed: {report['games_completed']}"
+    )
     print(f"Candidate score: {score}%")
+
     print(
         "Minimum passing score:",
         f"{report['minimum_passing_score']}%"
@@ -379,38 +623,56 @@ def approve_candidate(evaluation_path):
 
     print("\nIMPORTANT:")
     print("You are about to replace the approved model.")
-    print("The previous approved model will be backed up.")
+    print("The previous model will be backed up.")
     print()
     print("Only approve this model if you have reviewed")
     print("the evaluation results and want to promote it.")
     print()
 
     confirmation = input(
-        'Type APPROVE to approve this model: '
+        "Type APPROVE to approve this model: "
     ).strip()
 
     if confirmation != "APPROVE":
+
         print("\nApproval cancelled.")
         return False
 
-    # Prepare the new manifest before replacing the model.
     manifest = {
         "project": "Project Zero",
+
         "model_version": checkpoint.get(
-            "model_version", "Unknown"
+            "model_version",
+            "Unknown"
         ),
+
         "approved_at": datetime.now().isoformat(),
+
         "candidate_model": str(
             CANDIDATE_MODEL.relative_to(PROJECT_ROOT)
         ),
+
         "approved_model": str(
             APPROVED_MODEL.relative_to(PROJECT_ROOT)
         ),
-        "evaluation_report": str(evaluation_path),
+
+        "evaluation_report": str(
+            evaluation_path
+        ),
+
         "evaluation_score": score,
-        "minimum_passing_score": report["minimum_passing_score"],
-        "games_completed": report["games_completed"],
-        "games_requested": report["games_requested"]
+
+        "minimum_passing_score": report[
+            "minimum_passing_score"
+        ],
+
+        "games_completed": report[
+            "games_completed"
+        ],
+
+        "games_requested": report[
+            "games_requested"
+        ]
     }
 
     temporary_model = APPROVED_FOLDER / (
@@ -421,26 +683,63 @@ def approve_candidate(evaluation_path):
         "approved_model.json.tmp"
     )
 
+    previous_backup = None
+
     try:
-        # Prepare both replacement files first.
-        shutil.copy2(CANDIDATE_MODEL, temporary_model)
+
+        # Prepare both new files first.
+        shutil.copy2(
+            CANDIDATE_MODEL,
+            temporary_model
+        )
 
         with open(
             temporary_manifest,
             "w",
             encoding="utf-8"
         ) as file:
-            json.dump(manifest, file, indent=4)
 
-        # Back up the existing approved model.
-        backup_approved_model()
+            json.dump(
+                manifest,
+                file,
+                indent=4
+            )
 
-        # Replace the approved model and its manifest.
-        temporary_model.replace(APPROVED_MODEL)
-        temporary_manifest.replace(APPROVED_MANIFEST)
+        # Back up the previous approved model.
+        previous_backup = backup_approved_model()
+
+        # Replace the model and manifest.
+        temporary_model.replace(
+            APPROVED_MODEL
+        )
+
+        temporary_manifest.replace(
+            APPROVED_MANIFEST
+        )
+
+    except Exception as error:
+
+        print("\nApproval replacement failed.")
+        print("Attempting to restore the previous model...")
+
+        try:
+            restore_previous_state(
+                previous_backup
+            )
+
+        except Exception as restore_error:
+
+            raise RuntimeError(
+                "Approval failed and automatic restoration "
+                f"also failed: {restore_error}"
+            ) from error
+
+        raise RuntimeError(
+            f"Approval failed. Previous model restored: {error}"
+        )
 
     finally:
-        # Clean up temporary files if anything went wrong.
+
         if temporary_model.exists():
             temporary_model.unlink()
 
@@ -461,37 +760,58 @@ def approve_candidate(evaluation_path):
 
 def rollback_model(backup_name=None):
     """Restore an earlier approved model backup."""
+
     ensure_folders()
 
     if backup_name:
+
         backup_path = BACKUP_FOLDER / backup_name
+
     else:
+
         backups = sorted(
-            BACKUP_FOLDER.glob("project_zero_approved_*.pt"),
+            BACKUP_FOLDER.glob(
+                "project_zero_approved_*.pt"
+            ),
             reverse=True
         )
 
         if not backups:
-            raise RuntimeError("No model backups are available.")
+            raise RuntimeError(
+                "No model backups are available."
+            )
 
         backup_path = backups[0]
 
     # Prevent selecting a file outside the backup folder.
-    if backup_path.parent.resolve() != BACKUP_FOLDER.resolve():
-        raise RuntimeError("Invalid backup location.")
+    if (
+        backup_path.resolve().parent
+        != BACKUP_FOLDER.resolve()
+    ):
+        raise RuntimeError(
+            "Invalid backup location."
+        )
 
     if not backup_path.exists():
         raise RuntimeError(
             f"Backup not found: {backup_path.name}"
         )
 
-    checkpoint = load_checkpoint(backup_path)
+    print("\nValidating selected backup...")
 
-    if not isinstance(checkpoint, dict):
-        raise RuntimeError("Backup checkpoint is invalid.")
+    checkpoint = validate_checkpoint(
+        backup_path
+    )
 
-    if "model_state_dict" not in checkpoint:
-        raise RuntimeError("Backup has no model_state_dict.")
+    backup_manifest = backup_path.with_suffix(".json")
+
+    if backup_manifest.exists():
+
+        validate_manifest(
+            backup_manifest
+        )
+
+    print("Backup model is valid.")
 
     print("\n================================")
     print(" PROJECT ZERO - MODEL ROLLBACK")
@@ -502,39 +822,106 @@ def rollback_model(backup_name=None):
     print()
 
     confirmation = input(
-        'Type ROLLBACK to restore this model: '
+        "Type ROLLBACK to restore this model: "
     ).strip()
 
     if confirmation != "ROLLBACK":
+
         print("\nRollback cancelled.")
         return False
 
-    backup_approved_model()
+    previous_backup = None
 
     temporary_model = APPROVED_FOLDER / (
         "project_zero_approved.tmp"
     )
 
-    shutil.copy2(backup_path, temporary_model)
-    temporary_model.replace(APPROVED_MODEL)
+    temporary_manifest = APPROVED_FOLDER / (
+        "approved_model.json.tmp"
+    )
 
-    # Restore the matching manifest when available.
-    backup_manifest = backup_path.with_suffix(".json")
+    try:
 
-    if backup_manifest.exists():
-        shutil.copy2(backup_manifest, APPROVED_MANIFEST)
-    else:
-        save_json(
-            APPROVED_MANIFEST,
-            {
+        # Prepare the restoration files first.
+        shutil.copy2(
+            backup_path,
+            temporary_model
+        )
+
+        if backup_manifest.exists():
+
+            shutil.copy2(
+                backup_manifest,
+                temporary_manifest
+            )
+
+        else:
+
+            fallback_manifest = {
                 "project": "Project Zero",
+
                 "model_version": checkpoint.get(
-                    "model_version", "Unknown"
+                    "model_version",
+                    "Unknown"
                 ),
+
                 "approved_at": datetime.now().isoformat(),
+
                 "restored_from": backup_path.name
             }
+
+            with open(
+                temporary_manifest,
+                "w",
+                encoding="utf-8"
+            ) as file:
+
+                json.dump(
+                    fallback_manifest,
+                    file,
+                    indent=4
+                )
+
+        # Back up the current approved model.
+        previous_backup = backup_approved_model()
+
+        # Replace the approved files.
+        temporary_model.replace(
+            APPROVED_MODEL
         )
+
+        temporary_manifest.replace(
+            APPROVED_MANIFEST
+        )
+
+    except Exception as error:
+
+        print("\nRollback failed.")
+        print("Attempting to restore the previous model...")
+
+        try:
+            restore_previous_state(
+                previous_backup
+            )
+
+        except Exception as restore_error:
+
+            raise RuntimeError(
+                "Rollback failed and automatic restoration "
+                f"also failed: {restore_error}"
+            ) from error
+
+        raise RuntimeError(
+            f"Rollback failed. Previous model restored: {error}"
+        )
+
+    finally:
+
+        if temporary_model.exists():
+            temporary_model.unlink()
+
+        if temporary_manifest.exists():
+            temporary_manifest.unlink()
 
     print("\n================================")
     print(" MODEL ROLLED BACK SUCCESSFULLY")
@@ -548,6 +935,7 @@ def rollback_model(backup_name=None):
 # --------------------------------------------------
 
 def main():
+
     parser = argparse.ArgumentParser(
         description="Project Zero Model Manager"
     )
@@ -591,25 +979,43 @@ def main():
     args = parser.parse_args()
 
     try:
+
         if args.command == "status":
+
             show_status()
 
         elif args.command == "list-backups":
+
             list_backups()
 
         elif args.command == "approve":
-            evaluation_path = Path(args.evaluation)
+
+            evaluation_path = Path(
+                args.evaluation
+            )
 
             if not evaluation_path.is_absolute():
-                evaluation_path = PROJECT_ROOT / evaluation_path
 
-            approve_candidate(evaluation_path)
+                evaluation_path = (
+                    PROJECT_ROOT / evaluation_path
+                )
+
+            approve_candidate(
+                evaluation_path
+            )
 
         elif args.command == "rollback":
-            rollback_model(args.backup)
+
+            rollback_model(
+                args.backup
+            )
 
     except Exception as error:
-        print(f"\nModel Manager Error: {error}")
+
+        print(
+            f"\nModel Manager Error: {error}"
+        )
+
         sys.exit(1)
 
 
