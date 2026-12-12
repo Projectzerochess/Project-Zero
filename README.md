@@ -1,4 +1,3 @@
-
 # Project Zero
 
 ### From Zero. Beyond Limits.
@@ -11,7 +10,7 @@ This guide explains how to install Project Zero on Windows, macOS, Linux and Ras
 
 ---
 
-# 1. Project Zero features
+# 1. Project Zero Features
 
 - Play chess against Project Zero.
 - Legal chess move generation.
@@ -23,15 +22,18 @@ This guide explains how to install Project Zero on Windows, macOS, Linux and Ras
 - Train neural network models.
 - Evaluate candidate models before approval.
 - Manually approve and roll back models.
+- Automatic dependency checking.
+- Optional automatic Stockfish installation.
 - Optional automatic GitHub game synchronization.
 
-# 2. System requirements
+# 2. System Requirements
 
 Recommended:
+
 - Python 3.11 or newer.
 - 64-bit operating system where supported.
 - Internet connection for initial installation.
-- Enough available storage for Python, PyTorch and model files.
+- Available storage for Python packages and model files.
 - Stockfish for engine battles and game analysis.
 
 Project Zero can play locally without GitHub or a central server.
@@ -54,8 +56,6 @@ Python is required to run Project Zero.
 python --version
 ```
 
-You should see your installed Python version.
-
 ## macOS
 
 1. Visit https://www.python.org/downloads/macos/
@@ -70,8 +70,6 @@ python3 --version
 ```
 
 ## Linux
-
-Open a terminal.
 
 On Debian or Ubuntu-based distributions:
 
@@ -88,9 +86,7 @@ python3 --version
 
 ## Raspberry Pi OS
 
-Open Terminal on your Raspberry Pi.
-
-Enter:
+Open Terminal:
 
 ```bash
 sudo apt update
@@ -110,11 +106,13 @@ Git is used to download Project Zero and manage its source code.
 
 ## Windows
 
-1. Visit https://git-scm.com/downloads/win
-2. Download Git for Windows.
-3. Open the installer.
-4. Follow the installation instructions.
-5. Open Command Prompt and enter:
+Visit:
+
+https://git-scm.com/downloads/win
+
+Download Git for Windows and follow the installation instructions.
+
+Check:
 
 ```bash
 git --version
@@ -122,7 +120,7 @@ git --version
 
 ## macOS
 
-Open Terminal and enter:
+Open Terminal:
 
 ```bash
 xcode-select --install
@@ -130,17 +128,13 @@ xcode-select --install
 
 Follow the installation instructions.
 
-Alternatively, Git can be installed using Homebrew.
-
-Check the installation:
+Check:
 
 ```bash
 git --version
 ```
 
 ## Linux and Raspberry Pi OS
-
-Open Terminal:
 
 ```bash
 sudo apt update
@@ -153,7 +147,7 @@ Check:
 git --version
 ```
 
-# 5. Installing Thonny (optional)
+# 5. Installing Thonny (Optional)
 
 Thonny is a beginner-friendly Python editor.
 
@@ -163,11 +157,7 @@ Visit:
 
 https://thonny.org/
 
-Choose the installer for your operating system.
-
-Follow the installation instructions.
-
-On Linux and Raspberry Pi OS, you can also use:
+On Linux and Raspberry Pi OS:
 
 ```bash
 sudo apt install thonny
@@ -199,13 +189,13 @@ You can download the source code using either method.
 
 ## Method B: Git
 
-Open a terminal and enter:
+Open a terminal:
 
 ```bash
 git clone https://github.com/YOUR-USERNAME/Project-Zero.git
 ```
 
-Replace YOUR-USERNAME with the repository owner's GitHub username.
+Replace `YOUR-USERNAME` with the repository owner's GitHub username.
 
 Enter the project folder:
 
@@ -213,19 +203,17 @@ Enter the project folder:
 cd Project-Zero
 ```
 
-# 7. Creating a virtual environment
+# 7. Creating a Virtual Environment
 
 A virtual environment keeps Project Zero's Python dependencies separate from other Python programs.
 
 ## Windows
 
-Open Command Prompt inside the Project Zero folder:
-
 ```bash
 python -m venv project-zero-env
 ```
 
-Activate it:
+Activate:
 
 ```bash
 project-zero-env\Scripts\activate
@@ -254,70 +242,87 @@ source project-zero-env/bin/activate
 
 When activated, your terminal should show the environment name.
 
-# 8. Installing Python dependencies
+# 8. Installing Project Zero Dependencies
 
-Update pip:
+With your virtual environment activated, upgrade pip:
 
 ```bash
 python -m pip install --upgrade pip
 ```
 
-For supported Windows, macOS and Linux installations, install the project dependencies:
+Project Zero includes an automatic dependency installer in its launcher.
+
+Start Project Zero using:
 
 ```bash
-pip install -r requirements.txt
+python launch.py
 ```
 
-The dependencies include:
-
-| Package | Purpose |
-|---|---|
-| python-chess | Chess rules, legal moves and PGN |
-| numpy | Numerical calculations and training data |
-| torch | Neural networks and machine learning |
-| PySide6 | Graphical interface |
-
-## Raspberry Pi and other ARM computers
-
-PyTorch availability depends on the operating system, Python version and processor architecture.
-
-First install the other dependencies:
+On systems where the Python command is `python3`:
 
 ```bash
-pip install numpy python-chess PySide6
+python3 launch.py
 ```
 
-Then consult the official PyTorch installation instructions:
+The launcher checks the required dependencies:
+
+- python-chess
+- PySide6
+
+If a required dependency is missing, the launcher attempts to install it using the active Python interpreter.
+
+It also checks optional packages:
+
+- NumPy
+- PyTorch
+
+The launcher offers to install optional packages when they are missing.
+
+**Important:** PyTorch installation depends on your operating system, Python version and processor architecture. Automatic PyTorch installation is skipped on detected ARM systems, including Raspberry Pi.
+
+## Raspberry Pi and Other ARM Computers
+
+Install the compatible packages using your virtual environment:
+
+```bash
+python -m pip install python-chess PySide6 numpy
+```
+
+For neural network features, consult the official PyTorch installation instructions:
 
 https://pytorch.org/get-started/locally/
 
-Choose the correct operating system, package manager and processor-supported build.
-
-Install the compatible PyTorch package before using the neural network features.
-
-Do not assume that a Windows, macOS or x86 Linux PyTorch package will work on a Raspberry Pi.
+Choose a compatible build for your system.
 
 # 9. Installing Stockfish
 
 Stockfish is a separate chess engine used for engine battles, game analysis and training-data preparation.
 
+Project Zero automatically checks whether Stockfish is installed.
+
+If it cannot find Stockfish, the launcher can offer an installation method supported by your operating system.
+
+Installation always requires your permission.
+
 ## Windows
 
-1. Visit https://stockfishchess.org/download/
-2. Download the suitable Windows version.
-3. Extract the downloaded files.
-4. Locate the Stockfish executable.
-5. Make sure Project Zero can access its location.
+The launcher can use Windows Package Manager (WinGet) when available.
+
+Alternatively, visit:
+
+https://stockfishchess.org/download/
+
+Download and extract a suitable Windows version.
 
 ## macOS
 
-If you use Homebrew:
+If Homebrew is installed, use:
 
 ```bash
 brew install stockfish
 ```
 
-Alternatively, download Stockfish from:
+Alternatively, visit:
 
 https://stockfishchess.org/download/
 
@@ -341,8 +346,6 @@ Check that Stockfish is available:
 stockfish
 ```
 
-If Stockfish starts and displays its engine information, it is installed.
-
 Type:
 
 ```text
@@ -351,6 +354,16 @@ quit
 
 to exit.
 
+## If Stockfish Cannot Be Found
+
+Project Zero supports a manually configured Stockfish location using:
+
+`PZ_STOCKFISH_PATH`
+
+This allows users to specify the executable location when automatic detection does not find it.
+
+Stockfish is optional for normal chess games against Project Zero. Engine Battle and Stockfish-based analysis require it.
+
 # 10. Starting Project Zero
 
 Make sure your virtual environment is activated.
@@ -358,133 +371,23 @@ Make sure your virtual environment is activated.
 From the Project Zero folder, run:
 
 ```bash
-python engine/project_zero_gui.py
+python launch.py
 ```
 
-On systems where the Python command is `python3`, use:
+Or:
 
 ```bash
-python3 engine/project_zero_gui.py
+python3 launch.py
 ```
 
-The Project Zero graphical interface should open.
+The launcher will:
 
-# 11. Game storage
+1. Locate the Project Zero installation.
+2. Check required Python dependencies.
+3. Offer to install missing required dependencies.
+4. Check optional neural network dependencies.
+5. Detect Stockfish.
+6. Offer Stockfish installation if supported.
+7. Start the graphical chess interface.
 
-Project Zero saves games locally.
-
-```text
-games/
-├── human/
-├── stockfish/
-└── imported/
-```
-
-Training data and model files are stored separately.
-
-```text
-training/
-├── analysis/
-├── datasets/
-└── checkpoints/
-
-models/
-├── candidate/
-├── approved/
-└── backups/
-```
-
-Keep these folders when updating Project Zero if you want to preserve your games and trained models.
-
-# 12. Neural network and learning
-
-Project Zero includes a neural network with:
-
-- A policy head for move selection.
-- A value head for position evaluation.
-- A training pipeline.
-- Candidate model evaluation.
-- Manual model approval.
-- Model backup and rollback.
-
-Candidate models must pass evaluation before approval.
-
-Training can require substantial processing time and memory. Performance depends on the computer.
-
-# 13. Optional GitHub synchronization
-
-GitHub synchronization is optional.
-
-Project Zero can work locally without:
-- A GitHub account.
-- A GitHub access token.
-- A central learning server.
-- An internet connection during normal offline chess games.
-
-To enable synchronization, configure:
-
-- `PZ_GITHUB_TOKEN`
-- `PZ_GITHUB_REPO`
-- `PZ_GITHUB_BRANCH`
-
-The token should have only the repository permissions needed for game-file synchronization.
-
-Never publish your access token or commit it to the repository.
-
-# 14. Troubleshooting
-
-## Python command not found
-
-Python may not be installed or added to PATH.
-
-Reinstall Python or use the correct command for your system.
-
-## ModuleNotFoundError
-
-Make sure your virtual environment is activated.
-
-Then install the project dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
-## PyTorch installation problems
-
-Check that your Python version, operating system and processor are supported by the selected PyTorch build.
-
-Use:
-
-https://pytorch.org/get-started/locally/
-
-## Stockfish not found
-
-Make sure Stockfish is installed and available to Project Zero.
-
-## GUI does not open
-
-Check that:
-- Your virtual environment is activated.
-- PySide6 is installed.
-- Python dependencies are installed.
-- You are running the command from the Project Zero folder.
-
-If the problem continues, save the error message so it can be investigated.
-
-# 15. Project status
-
-Project Zero is under active development.
-
-The first public release is planned as a standalone beta.
-
-Some installation instructions and features may change as development continues.
-
-# License
-
-See [LICENSE](LICENSE).
-
----
-
-**Project Zero**
-
-*From Zero. Beyond Limits.*
+# 11. Game Storage
