@@ -1,7 +1,7 @@
 
 """
 Project Zero - Chess GUI
-Version: 0.8
+Version: 0.9
 
 Features:
 - Responsive 2D chessboard
@@ -16,6 +16,9 @@ Features:
 - Automatic background GitHub game syncing
 - Neural network status display
 - Automatic cross-platform Stockfish detection
+- Live GitHub sync status panel
+- Manual GitHub sync button
+- Last successful sync information
 """
 
 import sys
@@ -27,7 +30,9 @@ import chess.svg
 import chess.pgn
 import chess.engine
 
-from PySide6.QtCore import QByteArray, QSize, Qt, QThread, Signal
+from PySide6.QtCore import (
+    QByteArray, QSize, Qt, QThread, Signal, QTimer
+)
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -62,15 +67,12 @@ class AIThinkingWorker(QThread):
 
     def __init__(self, board):
         super().__init__()
-
-        # Give the worker its own copy of the position.
         self.board_snapshot = board.copy(stack=True)
 
     def run(self):
         try:
             move = choose_ai_move(self.board_snapshot)
             self.move_ready.emit(move)
-
         except Exception as error:
             self.error_occurred.emit(str(error))
 
@@ -340,7 +342,6 @@ class ChessBoard(QWidget):
             self.selected_square
         )
 
-        # Ask the player which piece they want when promoting.
         if (
             selected_piece
             and selected_piece.piece_type == chess.PAWN
@@ -798,18 +799,149 @@ class ProjectZero(QMainWindow):
         self.create_interface()
         self.update_neural_status()
 
+        # Refresh GitHub status once per second.
+        self.sync_timer = QTimer(self)
+        self.sync_timer.timeout.connect(
+            self.update_sync_status
+        )
+        self.sync_timer.start(1000)
+
+        # Show the initial sync status.
+        self.update_sync_status()
+
+    # -----------------------------------------------------
+    # GITHUB SYNC STATUS
+    # -----------------------------------------------------
+
     def request_github_sync(self):
-        """Request an upload without blocking the chess GUI."""
+        """Request an immediate sync without blocking the GUI."""
 
         if self.sync_service is not None:
             self.sync_service.trigger()
+            self.update_sync_status()
+
+    def sync_now(self):
+        """Manually request GitHub synchronization."""
+
+        if self.sync_service is None:
+            self.sync_status.setText(
+                "GitHub Sync: Service unavailable"
+            )
+            return
+
+        self.sync_service.trigger()
+
+        self.sync_status.setText(
+            "GitHub Sync: Sync requested..."
+        )
+
+        self.sync_button.setEnabled(False)
+
+        self.update_sync_status()
+
+    def update_sync_status(self):
+        """Read sync service status and update GUI labels."""
+
+        if not hasattr(self, "sync_status"):
+            return
+
+        if self.sync_service is None:
+            self.sync_status.setText(
+                "GitHub Sync: Unavailable"
+            )
+            self.sync_last_sync.setText(
+                "Last successful sync: Unknown"
+            )
+            self.sync_details.setText(
+                "The sync service could not start."
+            )
+            self.sync_button.setEnabled(False)
+            return
+
+        try:
+            information = self.sync_service.get_status()
+
+        except Exception as error:
+            self.sync_status.setText(
+                "GitHub Sync: Status unavailable"
+            )
+            self.sync_details.setText(str(error))
+            self.sync_button.setEnabled(False)
+            return
+
+        status = information.get("status", "unknown")
+        last_sync = information.get("last_sync")
+        last_error = information.get("last_error")
+
+        status_names = {
+            "stopped": "Stopped",
+            "starting": "Starting",
+            "disabled": "Disabled — No GitHub credentials",
+            "syncing": "Syncing...",
+            "successful": "Connected — Sync successful",
+            "failed": "Sync failed"
+        }
+
+        display_status = status_names.get(
+            status,
+            status.replace("_", " ").title()
+        )
+
+        self.sync_status.setText(
+            f"GitHub Sync: {display_status}"
+        )
+
+        if last_sync:
+            self.sync_last_sync.setText(
+                f"Last successful sync: {last_sync}"
+            )
+        else:
+            self.sync_last_sync.setText(
+                "Last successful sync: Not yet"
+            )
+
+        if status == "failed" and last_error:
+            self.sync_details.setText(
+                f"Error: {last_error}"
+            )
+            self.sync_details.setToolTip(last_error)
+
+        elif status == "disabled":
+            self.sync_details.setText(
+                "Local chess games still work. "
+                "Configure GitHub credentials to enable syncing."
+            )
+
+        elif status == "syncing":
+            self.sync_details.setText(
+                "Uploading and downloading saved games..."
+            )
+
+        elif status == "successful":
+            self.sync_details.setText(
+                "Your GitHub game synchronization is working."
+            )
+
+        elif status == "starting":
+            self.sync_details.setText(
+                "Starting the synchronization service..."
+            )
+
+        else:
+            self.sync_details.setText(
+                "GitHub synchronization is waiting."
+            )
+
+        # Allow another manual request unless currently syncing.
+        self.sync_button.setEnabled(
+            status not in ("syncing", "starting")
+        )
 
     # -----------------------------------------------------
     # NEURAL NETWORK STATUS
     # -----------------------------------------------------
 
     def update_neural_status(self):
-        """Display whether the neural engine is available."""
 
         neural_engine = get_neural_engine()
 
@@ -875,6 +1007,46 @@ class ProjectZero(QMainWindow):
             }
         """)
 
+        # GitHub synchronization panel.
+        sync_group = QGroupBox("GITHUB SYNC")
+        sync_layout = QVBoxLayout(sync_group)
+
+        self.sync_status = QLabel(
+            "GitHub Sync: Checking..."
+        )
+        self.sync_status.setWordWrap(True)
+
+        self.sync_last_sync = QLabel(
+            "Last successful sync: Checking..."
+        )
+        self.sync_last_sync.setWordWrap(True)
+
+        self.sync_details = QLabel(
+            "Checking synchronization service..."
+        )
+        self.sync_details.setWordWrap(True)
+
+        self.sync_status.setStyleSheet(
+            "color: #9fc47e; font-weight: bold;"
+        )
+
+        self.sync_last_sync.setStyleSheet(
+            "color: #aaaaaa; font-size: 11px;"
+        )
+
+        self.sync_details.setStyleSheet(
+            "color: #aaaaaa; font-size: 11px;"
+        )
+
+        self.sync_button = QPushButton("Sync Now")
+        self.sync_button.clicked.connect(self.sync_now)
+        self.style_button(self.sync_button)
+
+        sync_layout.addWidget(self.sync_status)
+        sync_layout.addWidget(self.sync_last_sync)
+        sync_layout.addWidget(self.sync_details)
+        sync_layout.addWidget(self.sync_button)
+
         self.status = QLabel("Your move — White")
         self.status.setStyleSheet(
             "color: white; font-size: 16px;"
@@ -917,9 +1089,10 @@ class ProjectZero(QMainWindow):
         side.insertWidget(0, title)
         side.insertWidget(1, tagline)
         side.insertWidget(2, self.neural_status)
-        side.insertWidget(3, self.status)
-        side.insertWidget(4, history_title)
-        side.insertWidget(5, self.history)
+        side.insertWidget(3, sync_group)
+        side.insertWidget(4, self.status)
+        side.insertWidget(5, history_title)
+        side.insertWidget(6, self.history)
 
         # Engine Battle section.
         battle_group = QGroupBox("ENGINE BATTLE")
@@ -1088,12 +1261,10 @@ class ProjectZero(QMainWindow):
 
         self.status.setText("Project Zero is thinking...")
 
-        # Prevent changes while the AI calculates.
         self.chess_board.interactive = False
         self.new_game_button.setEnabled(False)
         self.undo_button.setEnabled(False)
 
-        # Create a worker using a separate board copy.
         self.ai_worker = AIThinkingWorker(self.board)
 
         self.ai_worker.move_ready.connect(
@@ -1253,7 +1424,6 @@ class ProjectZero(QMainWindow):
         ):
             return
 
-        # Automatically locate Stockfish.
         stockfish_path = get_stockfish_path()
 
         if stockfish_path is None:
@@ -1316,7 +1486,6 @@ class ProjectZero(QMainWindow):
             self.battle_error
         )
 
-        # Every saved Stockfish game requests an immediate sync.
         self.battle_worker.game_saved.connect(
             lambda filename: self.request_github_sync()
         )
@@ -1388,6 +1557,9 @@ class ProjectZero(QMainWindow):
     # -----------------------------------------------------
 
     def closeEvent(self, event):
+
+        if hasattr(self, "sync_timer"):
+            self.sync_timer.stop()
 
         if self.ai_worker is not None:
             self.ai_worker.wait()
