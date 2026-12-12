@@ -1,7 +1,7 @@
 
 """
 Project Zero - Candidate Model Evaluation
-Version: 0.3
+Version: 0.4
 
 Evaluates a candidate neural network against the existing
 Project Zero minimax engine.
@@ -9,12 +9,22 @@ Project Zero minimax engine.
 The candidate plays using its policy network.
 The existing engine uses its normal search algorithm.
 
-Results are saved for review.
+Features:
+- Balanced White and Black evaluation games
+- Legal-move policy selection
+- Incomplete-game detection
+- Candidate scoring and passing threshold
+- SHA-256 candidate model fingerprint
+- Checks that the candidate does not change during evaluation
+- Detailed JSON evaluation reports
+- Manual approval remains required
+
 This script never automatically approves or replaces
 the official model.
 """
 
 import argparse
+import hashlib
 import json
 import sys
 
@@ -28,6 +38,10 @@ from datetime import datetime, timezone
 from model import create_model
 from encoding import encode_board, move_to_index
 
+
+# --------------------------------------------------
+# PROJECT PATHS AND SETTINGS
+# --------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -57,6 +71,63 @@ if str(ENGINE_FOLDER) not in sys.path:
 from project_zero import choose_ai_move
 
 
+# --------------------------------------------------
+# FILE FINGERPRINT
+# --------------------------------------------------
+
+def calculate_sha256(path):
+    """
+    Calculate the SHA-256 fingerprint of a file.
+
+    Reads the file in chunks to avoid loading the
+    entire checkpoint into memory.
+    """
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Candidate model not found: {path}"
+        )
+
+    sha256 = hashlib.sha256()
+
+    with open(path, "rb") as file:
+
+        while True:
+
+            chunk = file.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+
+
+def verify_candidate_unchanged(original_hash):
+    """
+    Check that the candidate file still has
+    the same fingerprint.
+    """
+
+    current_hash = calculate_sha256(
+        CANDIDATE_FILE
+    )
+
+    if current_hash != original_hash:
+
+        raise RuntimeError(
+            "The candidate model changed during evaluation. "
+            "The evaluation report will not be saved."
+        )
+
+    return True
+
+
+# --------------------------------------------------
+# LOAD CANDIDATE MODEL
+# --------------------------------------------------
+
 def load_candidate(device):
     """Load the experimental neural network and metadata."""
 
@@ -65,18 +136,31 @@ def load_candidate(device):
             f"Candidate model not found: {CANDIDATE_FILE}"
         )
 
+    # Fingerprint the exact candidate file being evaluated.
+    original_hash = calculate_sha256(
+        CANDIDATE_FILE
+    )
+
     try:
+
         checkpoint = torch.load(
             CANDIDATE_FILE,
             map_location=device,
             weights_only=True
         )
+
     except TypeError:
+
         # Compatibility with older PyTorch versions.
         checkpoint = torch.load(
             CANDIDATE_FILE,
             map_location=device
         )
+
+    # Make sure the file did not change while loading.
+    verify_candidate_unchanged(
+        original_hash
+    )
 
     if not isinstance(checkpoint, dict):
         raise ValueError(
@@ -101,22 +185,30 @@ def load_candidate(device):
         "model_version": checkpoint.get(
             "model_version", "unknown"
         ),
+
         "training_epoch": checkpoint.get(
             "epoch", "unknown"
         ),
+
         "training_validation_loss": checkpoint.get(
             "validation_loss", "unknown"
         ),
+
         "training_dataset_size": checkpoint.get(
             "dataset_size", "unknown"
         ),
+
         "training_source": checkpoint.get(
             "training_source", "unknown"
         )
     }
 
-    return model, metadata
+    return model, metadata, original_hash
 
+
+# --------------------------------------------------
+# NEURAL MOVE SELECTION
+# --------------------------------------------------
 
 def choose_neural_move(model, board, device):
     """Choose the highest-scoring legal move."""
@@ -128,6 +220,7 @@ def choose_neural_move(model, board, device):
     ).unsqueeze(0).to(device)
 
     with torch.no_grad():
+
         policy, _value = model(board_tensor)
 
     if policy.ndim != 2 or policy.shape[1] != POLICY_SIZE:
@@ -168,6 +261,10 @@ def choose_neural_move(model, board, device):
     return legal_moves[best_index]
 
 
+# --------------------------------------------------
+# PLAY ONE EVALUATION GAME
+# --------------------------------------------------
+
 def play_game(model, device, candidate_color, search_depth):
     """
     Play one evaluation game.
@@ -199,6 +296,7 @@ def play_game(model, device, candidate_color, search_depth):
             )
 
         if move is None or move not in board.legal_moves:
+
             return {
                 "result": "incomplete",
                 "termination": "Invalid or missing move",
@@ -210,6 +308,7 @@ def play_game(model, device, candidate_color, search_depth):
     outcome = board.outcome(claim_draw=True)
 
     if outcome is None:
+
         return {
             "result": "draw",
             "termination": "Move limit reached",
@@ -217,12 +316,15 @@ def play_game(model, device, candidate_color, search_depth):
         }
 
     if outcome.winner is None:
+
         result = "draw"
 
     elif outcome.winner == candidate_color:
+
         result = "candidate_win"
 
     else:
+
         result = "current_engine_win"
 
     return {
@@ -231,6 +333,10 @@ def play_game(model, device, candidate_color, search_depth):
         "moves": board.ply()
     }
 
+
+# --------------------------------------------------
+# EVALUATE MODEL
+# --------------------------------------------------
 
 def evaluate_model(
     games,
@@ -265,7 +371,10 @@ def evaluate_model(
     print("Current engine search depth:", search_depth)
     print("Minimum passing score:", pass_score, "%")
 
-    model, metadata = load_candidate(device)
+    # Load and fingerprint the candidate.
+    model, metadata, candidate_hash = load_candidate(device)
+
+    print("Candidate SHA-256:", candidate_hash)
 
     candidate_wins = 0
     engine_wins = 0
@@ -291,6 +400,7 @@ def evaluate_model(
         )
 
         try:
+
             result = play_game(
                 model,
                 device,
@@ -299,6 +409,7 @@ def evaluate_model(
             )
 
         except Exception as error:
+
             print("Game evaluation error:", error)
 
             result = {
@@ -317,15 +428,19 @@ def evaluate_model(
         game_results.append(result)
 
         if result["result"] == "candidate_win":
+
             candidate_wins += 1
 
         elif result["result"] == "current_engine_win":
+
             engine_wins += 1
 
         elif result["result"] == "draw":
+
             draws += 1
 
         else:
+
             incomplete_game_numbers.append(game_number)
 
         print(
@@ -337,6 +452,10 @@ def evaluate_model(
             f"Score: Candidate {candidate_wins} - "
             f"Engine {engine_wins} - Draws {draws}"
         )
+
+    # --------------------------------------------------
+    # CALCULATE RESULTS
+    # --------------------------------------------------
 
     completed_games = (
         candidate_wins + engine_wins + draws
@@ -357,6 +476,7 @@ def evaluate_model(
         ) * 100
 
     else:
+
         win_percentage = 0.0
         score_percentage = 0.0
 
@@ -379,9 +499,24 @@ def evaluate_model(
 
         evaluation_status = "NOT PASSED"
 
+    # --------------------------------------------------
+    # VERIFY CANDIDATE FINGERPRINT
+    # --------------------------------------------------
+
+    # Do not produce an approval-eligible report if the
+    # candidate changed while the games were being played.
+    verify_candidate_unchanged(
+        candidate_hash
+    )
+
+    # --------------------------------------------------
+    # BUILD EVALUATION REPORT
+    # --------------------------------------------------
+
     results = {
         "project": "Project Zero",
-        "evaluation_version": "0.3",
+
+        "evaluation_version": "0.4",
 
         "evaluated_at": datetime.now(
             timezone.utc
@@ -391,22 +526,35 @@ def evaluate_model(
             CANDIDATE_FILE.relative_to(PROJECT_ROOT)
         ),
 
+        "candidate_model_sha256": candidate_hash,
+
+        "candidate_hash_algorithm": "SHA-256",
+
         "candidate_metadata": metadata,
 
         "opponent": "Existing Project Zero minimax engine",
 
         "evaluation_method": {
-            "candidate": "Neural network policy selects the highest-scoring legal move",
+            "candidate": (
+                "Neural network policy selects "
+                "the highest-scoring legal move"
+            ),
+
             "opponent": "Existing Project Zero minimax search",
+
             "search_depth": search_depth,
+
             "maximum_plies": MAX_PLIES,
-            "colour_balance": "Equal games as White and Black"
+
+            "colour_balance": (
+                "Equal games as White and Black"
+            )
         },
 
         "games_requested": games,
+
         "games_completed": completed_games,
 
-        # The approval manager can check this list directly.
         "incomplete_games": incomplete_game_numbers,
 
         "incomplete_game_count": len(
@@ -414,10 +562,13 @@ def evaluate_model(
         ),
 
         "search_depth": search_depth,
+
         "maximum_plies": MAX_PLIES,
 
         "candidate_wins": candidate_wins,
+
         "current_engine_wins": engine_wins,
+
         "draws": draws,
 
         "candidate_win_percentage": round(
@@ -431,32 +582,42 @@ def evaluate_model(
         "minimum_passing_score": pass_score,
 
         "evaluation_passed": passed,
+
         "evaluation_status": evaluation_status,
 
         "game_results": game_results,
 
         "approval": "Manual review required",
+
         "official_model_replaced": False
     }
+
+    # --------------------------------------------------
+    # SAVE RESULTS
+    # --------------------------------------------------
 
     RESULTS_FOLDER.mkdir(
         parents=True,
         exist_ok=True
     )
 
-    timestamp = datetime.now(
+    report_timestamp = datetime.now(
         timezone.utc
     ).strftime("%Y%m%d_%H%M%S_%f")
 
     output_file = (
         RESULTS_FOLDER
-        / f"evaluation_{timestamp}.json"
+        / f"evaluation_{report_timestamp}.json"
     )
 
     output_file.write_text(
         json.dumps(results, indent=2),
         encoding="utf-8"
     )
+
+    # --------------------------------------------------
+    # DISPLAY RESULTS
+    # --------------------------------------------------
 
     print("\n========== EVALUATION COMPLETE ==========")
 
@@ -476,11 +637,18 @@ def evaluate_model(
     )
 
     print("Evaluation status:", evaluation_status)
+
+    print("Candidate SHA-256:", candidate_hash)
+
     print("Results saved to:", output_file)
 
     print("\nThe candidate has NOT been automatically approved.")
     print("The official model has NOT been replaced.")
 
+
+# --------------------------------------------------
+# COMMAND LINE
+# --------------------------------------------------
 
 def main():
 
