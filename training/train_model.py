@@ -1,7 +1,7 @@
 
 """
 Project Zero - Neural Network Training
-Version: 0.4
+Version: 0.5
 
 Trains Project Zero using its prepared chess dataset.
 
@@ -19,6 +19,9 @@ Features:
 - Stops training if dataset validation fails
 - Training and validation
 - Resume interrupted training
+- Dataset SHA-256 fingerprint protection
+- Prevents resuming with a changed dataset
+- Atomic checkpoint and candidate saving
 - Automatic best-candidate saving
 - Gradient clipping
 - Training history tracking
@@ -32,7 +35,9 @@ Features:
 """
 
 import argparse
+import hashlib
 import json
+import math
 import random
 
 import numpy as np
@@ -74,6 +79,66 @@ HISTORY_FILE = (
 )
 
 POLICY_SIZE = 64 * 64 * 5
+
+TRAINING_VERSION = "0.5"
+
+
+# ---------------------------------------------------------
+# DATASET FINGERPRINT
+# ---------------------------------------------------------
+
+def calculate_dataset_sha256(path):
+    """Calculate a SHA-256 fingerprint of the dataset file."""
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {path}"
+        )
+
+    sha256 = hashlib.sha256()
+
+    with open(path, "rb") as file:
+
+        while True:
+
+            chunk = file.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+
+
+# ---------------------------------------------------------
+# ATOMIC TORCH SAVING
+# ---------------------------------------------------------
+
+def atomic_torch_save(data, destination):
+    """Save a PyTorch checkpoint using a temporary file."""
+
+    destination = Path(destination)
+
+    temporary_file = destination.with_name(
+        destination.name + ".tmp"
+    )
+
+    try:
+
+        torch.save(
+            data,
+            temporary_file
+        )
+
+        temporary_file.replace(destination)
+
+    except Exception:
+
+        if temporary_file.exists():
+            temporary_file.unlink()
+
+        raise
 
 
 # ---------------------------------------------------------
@@ -315,11 +380,12 @@ def save_checkpoint(
     epoch,
     best_loss,
     history,
-    dataset_size
+    dataset_size,
+    dataset_sha256
 ):
-    """Save training progress so it can be resumed."""
+    """Save training progress so it can be resumed safely."""
 
-    torch.save(
+    atomic_torch_save(
         {
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
@@ -327,7 +393,8 @@ def save_checkpoint(
             "best_validation_loss": best_loss,
             "history": history,
             "dataset_size": dataset_size,
-            "training_script_version": "0.4",
+            "dataset_sha256": dataset_sha256,
+            "training_script_version": TRAINING_VERSION,
         },
         CHECKPOINT_FILE
     )
@@ -342,11 +409,12 @@ def save_candidate(
     validation_loss,
     epoch,
     dataset_size,
+    dataset_sha256,
     training_settings
 ):
     """Save the best experimental neural network."""
 
-    torch.save(
+    atomic_torch_save(
         {
             "model_state_dict": model.state_dict(),
             "channels": 64,
@@ -354,10 +422,11 @@ def save_candidate(
             "epoch": epoch,
             "validation_loss": validation_loss,
             "dataset_size": dataset_size,
+            "dataset_sha256": dataset_sha256,
             "training_settings": training_settings,
             "training_source": "Project Zero analysis dataset",
             "model_version": "0.2",
-            "training_script_version": "0.4",
+            "training_script_version": TRAINING_VERSION,
         },
         CANDIDATE_FILE
     )
@@ -413,6 +482,13 @@ def train_model(
 
     validate_dataset_before_training()
 
+    # Calculate the fingerprint after validation.
+    dataset_sha256 = calculate_dataset_sha256(
+        DATASET_FILE
+    )
+
+    print("\nDataset SHA-256:", dataset_sha256)
+
     # -----------------------------------------------------
     # OUTPUT FOLDERS
     # -----------------------------------------------------
@@ -454,6 +530,19 @@ def train_model(
     # -----------------------------------------------------
 
     dataset = load_dataset()
+
+    # Confirm the dataset did not change while being loaded.
+    loaded_dataset_sha256 = calculate_dataset_sha256(
+        DATASET_FILE
+    )
+
+    if loaded_dataset_sha256 != dataset_sha256:
+
+        raise RuntimeError(
+            "The dataset changed while it was being loaded. "
+            "Training has been cancelled. "
+            "Prepare and validate the dataset again."
+        )
 
     total_positions = len(dataset)
 
@@ -526,10 +615,85 @@ def train_model(
                 "No training checkpoint exists to resume."
             )
 
-        checkpoint = torch.load(
-            CHECKPOINT_FILE,
-            map_location=device
+        try:
+
+            checkpoint = torch.load(
+                CHECKPOINT_FILE,
+                map_location=device,
+                weights_only=True
+            )
+
+        except TypeError:
+
+            checkpoint = torch.load(
+                CHECKPOINT_FILE,
+                map_location=device
+            )
+
+        if not isinstance(checkpoint, dict):
+
+            raise ValueError(
+                "Training checkpoint has an invalid format."
+            )
+
+        required_checkpoint_fields = (
+            "epoch",
+            "model_state_dict",
+            "optimizer_state_dict",
+            "dataset_sha256"
         )
+
+        for field in required_checkpoint_fields:
+
+            if field not in checkpoint:
+
+                raise RuntimeError(
+                    f"Checkpoint is missing '{field}'. "
+                    "This checkpoint was created by an older "
+                    "training version and cannot be safely resumed. "
+                    "Start a fresh training session without --resume."
+                )
+
+        previous_fingerprint = checkpoint["dataset_sha256"]
+
+        if (
+            not isinstance(previous_fingerprint, str)
+            or len(previous_fingerprint) != 64
+            or any(
+                character not in "0123456789abcdefABCDEF"
+                for character in previous_fingerprint
+            )
+        ):
+
+            raise RuntimeError(
+                "Checkpoint contains an invalid dataset fingerprint. "
+                "Training cannot safely resume."
+            )
+
+        if previous_fingerprint.lower() != dataset_sha256.lower():
+
+            raise RuntimeError(
+                "\nDATASET FINGERPRINT MISMATCH.\n"
+                "The dataset has changed since the checkpoint "
+                "was created.\n"
+                "Resuming could mix incompatible training data.\n"
+                "Training has been cancelled.\n"
+                "Start a fresh training session without --resume."
+            )
+
+        previous_dataset_size = checkpoint.get(
+            "dataset_size"
+        )
+
+        if (
+            previous_dataset_size is not None
+            and previous_dataset_size != total_positions
+        ):
+
+            raise RuntimeError(
+                "Checkpoint dataset size does not match "
+                "the current dataset."
+            )
 
         model.load_state_dict(
             checkpoint["model_state_dict"]
@@ -551,25 +715,13 @@ def train_model(
             []
         )
 
-        previous_dataset_size = checkpoint.get(
-            "dataset_size"
-        )
+        if not isinstance(history, list):
 
-        if (
-            previous_dataset_size is not None
-            and previous_dataset_size != total_positions
-        ):
-
-            print(
-                "\nWARNING: The dataset size has changed "
-                "since the checkpoint was created."
+            raise ValueError(
+                "Checkpoint training history is invalid."
             )
 
-            print(
-                "The previous model will continue training "
-                "on the current dataset."
-            )
-
+        print("Dataset fingerprint verified.")
         print("Resuming from epoch:", start_epoch)
 
     # -----------------------------------------------------
@@ -606,12 +758,11 @@ def train_model(
         planned_epochs=epochs - start_epoch + 1
     )
 
-    # Add details about this particular training session.
-
     tracker.current_run["starting_epoch"] = start_epoch
     tracker.current_run["target_final_epoch"] = epochs
     tracker.current_run["device"] = str(device)
     tracker.current_run["dataset_size"] = total_positions
+    tracker.current_run["dataset_sha256"] = dataset_sha256
     tracker.current_run["batch_size"] = batch_size
     tracker.current_run["learning_rate"] = learning_rate
 
@@ -711,6 +862,7 @@ def train_model(
                     validation_loss,
                     epoch,
                     total_positions,
+                    dataset_sha256,
                     training_settings
                 )
 
@@ -726,7 +878,8 @@ def train_model(
                 epoch,
                 best_validation_loss,
                 history,
-                total_positions
+                total_positions,
+                dataset_sha256
             )
 
             save_history(history)
@@ -831,8 +984,11 @@ def main():
     if args.batch_size < 1:
         parser.error("Batch size must be at least 1.")
 
-    if args.learning_rate <= 0:
-        parser.error("Learning rate must be positive.")
+    if (
+        not math.isfinite(args.learning_rate)
+        or args.learning_rate <= 0
+    ):
+        parser.error("Learning rate must be a finite positive number.")
 
     train_model(
         epochs=args.epochs,
