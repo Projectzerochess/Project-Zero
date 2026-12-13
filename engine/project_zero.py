@@ -1,7 +1,7 @@
 
 """
 Project Zero - Chess AI
-Version: 0.6
+Version: 0.7
 
 Features:
 - Minimax search
@@ -13,7 +13,9 @@ Features:
 - Configurable neural evaluation weight
 - Neural policy move ordering
 - Automatic fallback to traditional evaluation
-- PGN saving for human games and Stockfish battles
+- Centralized PGN saving through GameManager
+- Human games saved in games/human
+- Stockfish battles saved in games/stockfish
 """
 
 from pathlib import Path
@@ -26,6 +28,9 @@ try:
 except ImportError:
     print("The python-chess package is missing.")
     raise SystemExit
+
+
+from game_manager import GameManager
 
 
 # =========================================================
@@ -47,6 +52,17 @@ NEURAL_EVALUATION_WEIGHT = 0.25
 
 _neural_engine = None
 _neural_engine_attempted = False
+_game_manager = None
+
+
+def get_game_manager():
+    """Return the shared GameManager instance, creating it when needed."""
+    global _game_manager
+
+    if _game_manager is None:
+        _game_manager = GameManager()
+
+    return _game_manager
 
 
 def normalise_depth(depth):
@@ -646,43 +662,28 @@ def print_board(board):
 
 
 # =========================================================
-# SAVE HUMAN GAME
+# CENTRAL GAME SAVING
 # =========================================================
 
 def save_game(board, result):
-    """Save a Human vs Project Zero game."""
+    """Save a Human vs Project Zero game through GameManager."""
 
-    games_folder = Path("games") / "human"
-    games_folder.mkdir(parents=True, exist_ok=True)
+    headers = {
+        "Event": "Human vs Project Zero",
+        "White": "Human",
+        "Black": "Project Zero",
+        "Result": result,
+        "Date": datetime.now().strftime("%Y.%m.%d")
+    }
 
-    game = chess.pgn.Game()
-    game.setup(chess.Board())
-
-    game.headers["Event"] = "Human vs Project Zero"
-    game.headers["White"] = "Human"
-    game.headers["Black"] = "Project Zero"
-    game.headers["Result"] = result
-    game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
-
-    node = game
-
-    for move in board.move_stack:
-        node = node.add_variation(move)
-
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    filename = games_folder / f"human_{stamp}.pgn"
-
-    with filename.open("w", encoding="utf-8") as file:
-        print(game, file=file, end="\n\n")
+    filename = get_game_manager().save_human_game(
+        board,
+        headers=headers
+    )
 
     print(f"Game saved to: {filename}")
-
     return filename
 
-
-# =========================================================
-# SAVE STOCKFISH BATTLE GAME
-# =========================================================
 
 def save_battle_game(
     board,
@@ -690,45 +691,31 @@ def save_battle_game(
     project_zero_color,
     termination="Normal"
 ):
-    """Save one completed Project Zero vs Stockfish game."""
+    """Save a Project Zero vs Stockfish game through GameManager."""
 
-    games_folder = Path("games") / "stockfish"
-    games_folder.mkdir(parents=True, exist_ok=True)
+    headers = {
+        "Event": "Project Zero vs Stockfish",
+        "White": (
+            "Project Zero"
+            if project_zero_color == chess.WHITE
+            else "Stockfish"
+        ),
+        "Black": (
+            "Stockfish"
+            if project_zero_color == chess.WHITE
+            else "Project Zero"
+        ),
+        "Result": result,
+        "Date": datetime.now().strftime("%Y.%m.%d"),
+        "Termination": termination
+    }
 
-    game = chess.pgn.Game()
-    game.setup(chess.Board())
-
-    game.headers["Event"] = "Project Zero vs Stockfish"
-
-    game.headers["White"] = (
-        "Project Zero"
-        if project_zero_color == chess.WHITE
-        else "Stockfish"
+    filename = get_game_manager().save_stockfish_game(
+        board,
+        headers=headers
     )
-
-    game.headers["Black"] = (
-        "Stockfish"
-        if project_zero_color == chess.WHITE
-        else "Project Zero"
-    )
-
-    game.headers["Result"] = result
-    game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
-    game.headers["Termination"] = termination
-
-    node = game
-
-    for move in board.move_stack:
-        node = node.add_variation(move)
-
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    filename = games_folder / f"battle_{stamp}.pgn"
-
-    with filename.open("w", encoding="utf-8") as file:
-        print(game, file=file, end="\n\n")
 
     print(f"Battle saved to: {filename}")
-
     return filename
 
 
