@@ -1,7 +1,7 @@
 
 """
 Project Zero - Training Run Tracker
-Version: 0.1
+Version: 0.2
 
 Tracks individual neural network training runs.
 
@@ -9,16 +9,23 @@ Features:
 - Unique training run IDs
 - Start and completion timestamps
 - Epoch-by-epoch loss tracking
+- Sequential epoch validation
+- Supports resumed training sessions
+- Prevents duplicate or skipped epochs
+- Enforces planned epoch counts
 - Best validation loss tracking
 - Final training and validation losses
 - Completed and interrupted run statuses
 - Automatic JSON saving
 - Atomic file updates
 - Detects unfinished runs when a new run starts
+- Returns protected copies of run history
 """
 
+import copy
 import json
 import math
+import os
 import uuid
 
 from datetime import datetime, timezone
@@ -40,7 +47,7 @@ RUN_HISTORY_FILE = CHECKPOINT_FOLDER / "training_runs.json"
 # VERSION
 # ---------------------------------------------------------
 
-TRACKER_VERSION = "0.1"
+TRACKER_VERSION = "0.2"
 
 
 # ---------------------------------------------------------
@@ -93,6 +100,21 @@ class TrainingRunTracker:
 
             raise ValueError(
                 f"{name} must be finite."
+            )
+
+        return value
+
+    @staticmethod
+    def validate_positive_integer(value, name):
+
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 1
+        ):
+
+            raise ValueError(
+                f"{name} must be a positive integer."
             )
 
         return value
@@ -170,16 +192,18 @@ class TrainingRunTracker:
                 json.dump(
                     self.data,
                     file,
-                    indent=4
+                    indent=4,
+                    allow_nan=False
                 )
 
                 file.flush()
+                os.fsync(file.fileno())
 
             temporary_file.replace(
                 self.history_path
             )
 
-        except OSError:
+        except Exception:
 
             if temporary_file.exists():
 
@@ -213,6 +237,13 @@ class TrainingRunTracker:
                 "This tracker already has an active run."
             )
 
+        if planned_epochs is not None:
+
+            self.validate_positive_integer(
+                planned_epochs,
+                "Planned epochs"
+            )
+
         # Mark unfinished runs from previous sessions.
 
         for run in self.data["runs"]:
@@ -244,6 +275,7 @@ class TrainingRunTracker:
             "started_at": timestamp,
             "completed_at": None,
             "planned_epochs": planned_epochs,
+            "starting_epoch": 1,
             "epochs_completed": 0,
             "final_training_loss": None,
             "final_validation_loss": None,
@@ -277,11 +309,10 @@ class TrainingRunTracker:
                 "No active training run."
             )
 
-        if not isinstance(epoch, int) or epoch < 1:
-
-            raise ValueError(
-                "Epoch must be a positive integer."
-            )
+        self.validate_positive_integer(
+            epoch,
+            "Epoch"
+        )
 
         training_loss = self.validate_loss(
             training_loss,
@@ -294,6 +325,47 @@ class TrainingRunTracker:
         )
 
         run = self.current_run
+
+        recorded_epochs = run.get("epochs", [])
+
+        starting_epoch = run.get(
+            "starting_epoch",
+            1
+        )
+
+        expected_epoch = (
+            starting_epoch + len(recorded_epochs)
+        )
+
+        # ---------------------------------------------
+        # SEQUENTIAL EPOCH VALIDATION
+        # ---------------------------------------------
+
+        if epoch != expected_epoch:
+
+            raise ValueError(
+                f"Unexpected epoch number: {epoch}. "
+                f"The next expected epoch is {expected_epoch}."
+            )
+
+        # ---------------------------------------------
+        # PLANNED EPOCH VALIDATION
+        # ---------------------------------------------
+
+        planned_epochs = run.get("planned_epochs")
+
+        if (
+            planned_epochs is not None
+            and len(recorded_epochs) >= planned_epochs
+        ):
+
+            raise ValueError(
+                "This run has already recorded all planned epochs."
+            )
+
+        # ---------------------------------------------
+        # CREATE EPOCH RECORD
+        # ---------------------------------------------
 
         epoch_record = {
             "epoch": epoch,
@@ -335,6 +407,31 @@ class TrainingRunTracker:
 
         run = self.current_run
 
+        planned_epochs = run.get("planned_epochs")
+
+        completed_epochs = run.get(
+            "epochs_completed",
+            0
+        )
+
+        if (
+            planned_epochs is not None
+            and completed_epochs != planned_epochs
+        ):
+
+            raise RuntimeError(
+                "Cannot complete training run. "
+                f"Expected {planned_epochs} epochs, "
+                f"but only {completed_epochs} were recorded."
+            )
+
+        if completed_epochs < 1:
+
+            raise RuntimeError(
+                "Cannot complete a training run without "
+                "recording at least one epoch."
+            )
+
         run["status"] = "completed"
 
         run["completed_at"] = self.get_timestamp()
@@ -371,7 +468,9 @@ class TrainingRunTracker:
 
     def get_runs(self):
 
-        return self.data["runs"]
+        return copy.deepcopy(
+            self.data["runs"]
+        )
 
     # -----------------------------------------------------
     # GET RUN
@@ -379,7 +478,12 @@ class TrainingRunTracker:
 
     def get_run(self, run_id):
 
-        return self.find_run(run_id)
+        run = self.find_run(run_id)
+
+        if run is None:
+            return None
+
+        return copy.deepcopy(run)
 
     # -----------------------------------------------------
     # GET SUMMARY
