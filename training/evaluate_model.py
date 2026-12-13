@@ -1,21 +1,21 @@
 
 """
 Project Zero - Candidate Model Evaluation
-Version: 0.4
+Version: 0.5
 
 Evaluates a candidate neural network against the existing
 Project Zero minimax engine.
-
-The candidate plays using its policy network.
-The existing engine uses its normal search algorithm.
 
 Features:
 - Balanced White and Black evaluation games
 - Legal-move policy selection
 - Incomplete-game detection
+- Move-limit games cannot count as draws
 - Candidate scoring and passing threshold
+- Finite-number input validation
 - SHA-256 candidate model fingerprint
 - Checks that the candidate does not change during evaluation
+- Atomic JSON evaluation reports
 - Detailed JSON evaluation reports
 - Manual approval remains required
 
@@ -26,6 +26,8 @@ the official model.
 import argparse
 import hashlib
 import json
+import math
+import os
 import sys
 
 import chess
@@ -63,12 +65,78 @@ DEFAULT_PASS_SCORE = 50.0
 MAX_PLIES = 300
 POLICY_SIZE = 64 * 64 * 5
 
+EVALUATION_VERSION = "0.5"
+
 
 # Allow importing the existing Project Zero engine.
 if str(ENGINE_FOLDER) not in sys.path:
     sys.path.insert(0, str(ENGINE_FOLDER))
 
 from project_zero import choose_ai_move
+
+
+# --------------------------------------------------
+# INPUT VALIDATION
+# --------------------------------------------------
+
+def validate_evaluation_settings(
+    games,
+    search_depth,
+    pass_score
+):
+    """Validate evaluation settings before starting."""
+
+    if (
+        not isinstance(games, int)
+        or isinstance(games, bool)
+        or games < 2
+        or games % 2 != 0
+    ):
+
+        raise ValueError(
+            "The number of games must be an even integer "
+            "and at least 2."
+        )
+
+    if (
+        not isinstance(search_depth, int)
+        or isinstance(search_depth, bool)
+        or search_depth < 1
+    ):
+
+        raise ValueError(
+            "Search depth must be a positive integer."
+        )
+
+    try:
+
+        pass_score = float(pass_score)
+
+    except (TypeError, ValueError):
+
+        raise ValueError(
+            "Pass score must be a valid number."
+        )
+
+    if not math.isfinite(pass_score):
+
+        raise ValueError(
+            "Pass score must be finite."
+        )
+
+    if not 0 <= pass_score <= 100:
+
+        raise ValueError(
+            "Pass score must be between 0 and 100."
+        )
+
+    if MAX_PLIES < 1:
+
+        raise ValueError(
+            "Maximum plies must be positive."
+        )
+
+    return pass_score
 
 
 # --------------------------------------------------
@@ -83,9 +151,12 @@ def calculate_sha256(path):
     entire checkpoint into memory.
     """
 
+    path = Path(path)
+
     if not path.exists():
+
         raise FileNotFoundError(
-            f"Candidate model not found: {path}"
+            f"File not found: {path}"
         )
 
     sha256 = hashlib.sha256()
@@ -125,6 +196,47 @@ def verify_candidate_unchanged(original_hash):
 
 
 # --------------------------------------------------
+# ATOMIC REPORT SAVING
+# --------------------------------------------------
+
+def save_evaluation_report(results, output_file):
+    """Save an evaluation report without partial JSON files."""
+
+    output_file = Path(output_file)
+
+    temporary_file = output_file.with_name(
+        output_file.name + ".tmp"
+    )
+
+    try:
+
+        with open(
+            temporary_file,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            json.dump(
+                results,
+                file,
+                indent=4,
+                allow_nan=False
+            )
+
+            file.flush()
+            os.fsync(file.fileno())
+
+        temporary_file.replace(output_file)
+
+    except Exception:
+
+        if temporary_file.exists():
+            temporary_file.unlink()
+
+        raise
+
+
+# --------------------------------------------------
 # LOAD CANDIDATE MODEL
 # --------------------------------------------------
 
@@ -132,6 +244,7 @@ def load_candidate(device):
     """Load the experimental neural network and metadata."""
 
     if not CANDIDATE_FILE.exists():
+
         raise FileNotFoundError(
             f"Candidate model not found: {CANDIDATE_FILE}"
         )
@@ -163,13 +276,21 @@ def load_candidate(device):
     )
 
     if not isinstance(checkpoint, dict):
+
         raise ValueError(
             "Candidate checkpoint has an invalid format."
         )
 
     if "model_state_dict" not in checkpoint:
+
         raise ValueError(
             "Candidate checkpoint has no model state dictionary."
+        )
+
+    if not isinstance(checkpoint["model_state_dict"], dict):
+
+        raise ValueError(
+            "Candidate model state dictionary is invalid."
         )
 
     model = create_model()
@@ -223,7 +344,12 @@ def choose_neural_move(model, board, device):
 
         policy, _value = model(board_tensor)
 
-    if policy.ndim != 2 or policy.shape[1] != POLICY_SIZE:
+    if (
+        policy.ndim != 2
+        or policy.shape[0] != 1
+        or policy.shape[1] != POLICY_SIZE
+    ):
+
         raise ValueError(
             "Candidate returned an unexpected policy shape."
         )
@@ -250,6 +376,7 @@ def choose_neural_move(model, board, device):
     )
 
     if not torch.isfinite(legal_scores).all():
+
         raise ValueError(
             "Candidate returned invalid move scores."
         )
@@ -271,6 +398,9 @@ def play_game(model, device, candidate_color, search_depth):
 
     The candidate neural network plays one colour.
     The existing Project Zero engine plays the other.
+
+    A game reaching MAX_PLIES without a real game
+    outcome is classified as incomplete, not a draw.
     """
 
     board = chess.Board()
@@ -305,13 +435,14 @@ def play_game(model, device, candidate_color, search_depth):
 
         board.push(move)
 
+    # Check whether the game actually ended.
     outcome = board.outcome(claim_draw=True)
 
     if outcome is None:
 
         return {
-            "result": "draw",
-            "termination": "Move limit reached",
+            "result": "incomplete",
+            "termination": "Maximum ply limit reached",
             "moves": board.ply()
         }
 
@@ -345,33 +476,27 @@ def evaluate_model(
 ):
     """Run the candidate model evaluation."""
 
-    if games < 2 or games % 2 != 0:
-        raise ValueError(
-            "The number of games must be even and at least 2 "
-            "so both colours are tested equally."
-        )
-
-    if search_depth < 1:
-        raise ValueError(
-            "Search depth must be at least 1."
-        )
-
-    if not 0 <= pass_score <= 100:
-        raise ValueError(
-            "Pass score must be between 0 and 100."
-        )
+    pass_score = validate_evaluation_settings(
+        games,
+        search_depth,
+        pass_score
+    )
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
     print("\nProject Zero model evaluation")
+    print("Evaluation version:", EVALUATION_VERSION)
     print("Device:", device)
     print("Games:", games)
     print("Current engine search depth:", search_depth)
     print("Minimum passing score:", pass_score, "%")
 
-    # Load and fingerprint the candidate.
+    # --------------------------------------------------
+    # LOAD AND FINGERPRINT CANDIDATE
+    # --------------------------------------------------
+
     model, metadata, candidate_hash = load_candidate(device)
 
     print("Candidate SHA-256:", candidate_hash)
@@ -383,6 +508,10 @@ def evaluate_model(
     incomplete_game_numbers = []
 
     game_results = []
+
+    # --------------------------------------------------
+    # PLAY EVALUATION GAMES
+    # --------------------------------------------------
 
     for game_number in range(1, games + 1):
 
@@ -513,14 +642,16 @@ def evaluate_model(
     # BUILD EVALUATION REPORT
     # --------------------------------------------------
 
+    evaluated_at = datetime.now(
+        timezone.utc
+    ).isoformat()
+
     results = {
         "project": "Project Zero",
 
-        "evaluation_version": "0.4",
+        "evaluation_version": EVALUATION_VERSION,
 
-        "evaluated_at": datetime.now(
-            timezone.utc
-        ).isoformat(),
+        "evaluated_at": evaluated_at,
 
         "candidate_model": str(
             CANDIDATE_FILE.relative_to(PROJECT_ROOT)
@@ -548,6 +679,11 @@ def evaluate_model(
 
             "colour_balance": (
                 "Equal games as White and Black"
+            ),
+
+            "move_limit_handling": (
+                "Games reaching the move limit are incomplete "
+                "and do not count as draws."
             )
         },
 
@@ -610,9 +746,14 @@ def evaluate_model(
         / f"evaluation_{report_timestamp}.json"
     )
 
-    output_file.write_text(
-        json.dumps(results, indent=2),
-        encoding="utf-8"
+    # Verify again immediately before saving.
+    verify_candidate_unchanged(
+        candidate_hash
+    )
+
+    save_evaluation_report(
+        results,
+        output_file
     )
 
     # --------------------------------------------------
@@ -678,16 +819,17 @@ def main():
 
     args = parser.parse_args()
 
-    if args.games < 2 or args.games % 2 != 0:
-        parser.error(
-            "Use an even number of games, at least 2."
+    try:
+
+        validate_evaluation_settings(
+            args.games,
+            args.depth,
+            args.pass_score
         )
 
-    if args.depth < 1:
-        parser.error("Search depth must be at least 1.")
+    except ValueError as error:
 
-    if not 0 <= args.pass_score <= 100:
-        parser.error("Pass score must be between 0 and 100.")
+        parser.error(str(error))
 
     evaluate_model(
         games=args.games,
