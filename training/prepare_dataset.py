@@ -1,7 +1,7 @@
 
 """
 Project Zero - Dataset Preparation
-Version: 0.3
+Version: 0.4
 
 Converts validated Stockfish analysis into neural-network
 training data.
@@ -17,18 +17,19 @@ Outputs:
     training/datasets/dataset_summary.json
 
 Features:
-- Uses the Learning Data Manager to validate games.
+- Uses Learning Data Manager validation.
 - Only includes games marked as ready.
 - Supports human, Stockfish and imported games.
 - Validates positions, legal moves and evaluations.
-- Skips incomplete or invalid games.
-- Keeps the existing neural-network dataset format.
+- Tracks original game sources and game numbers.
+- Preserves compatibility with train_model.py.
+- Saves datasets safely.
 - Generates a detailed dataset summary.
-- Protects existing datasets if preparation fails.
 """
 
 import json
 import math
+
 import numpy as np
 import chess
 
@@ -96,12 +97,9 @@ def load_analysis_file(path):
 # ---------------------------------------------------------
 
 def build_ready_game_lookup(report):
-    """
-    Build a lookup of games approved by the
-    Learning Data Manager.
-    """
+    """Find games approved by the Learning Data Manager."""
 
-    ready_games = {}
+    ready_games = set()
 
     for game in report.get("games", []):
 
@@ -117,7 +115,7 @@ def build_ready_game_lookup(report):
             game.get("game_number")
         )
 
-        ready_games[key] = True
+        ready_games.add(key)
 
     return ready_games
 
@@ -139,7 +137,7 @@ def prepare_dataset():
         return
 
     # -----------------------------------------------------
-    # RUN LEARNING DATA VALIDATION
+    # VALIDATE LEARNING DATA
     # -----------------------------------------------------
 
     print("Checking learning data...")
@@ -149,14 +147,11 @@ def prepare_dataset():
 
     ready_games = build_ready_game_lookup(report)
 
-    print(
-        "Validated games:",
-        len(ready_games)
-    )
+    print("Validated games:", len(ready_games))
 
     if not ready_games:
-        print("\nNo validated games are ready.")
-        print("The existing dataset was not changed.")
+        print("No validated games are ready.")
+        print("Existing dataset was not changed.")
         return
 
     # -----------------------------------------------------
@@ -174,11 +169,15 @@ def prepare_dataset():
     boards = []
     policy_targets = []
     value_targets = []
+
     fens = []
     source_files = []
+    game_sources = []
+    game_numbers = []
 
     skipped_games = 0
     skipped_positions = 0
+
     file_count = 0
     games_used = 0
 
@@ -202,7 +201,7 @@ def prepare_dataset():
             ValueError
         ) as error:
 
-            print(f"Skipping file: {error}")
+            print("Skipping file:", error)
             skipped_games += 1
             continue
 
@@ -237,7 +236,11 @@ def prepare_dataset():
 
             game_number = analysis_game.get("game_number")
 
-            if not isinstance(game_number, int):
+            if (
+                not isinstance(game_number, int)
+                or isinstance(game_number, bool)
+                or game_number < 1
+            ):
                 skipped_games += 1
                 continue
 
@@ -247,9 +250,7 @@ def prepare_dataset():
                 game_number
             )
 
-            # Only use games approved by the manager.
             if game_key not in ready_games:
-
                 skipped_games += 1
                 continue
 
@@ -287,9 +288,7 @@ def prepare_dataset():
                     if not board.is_valid():
                         raise ValueError("Invalid chess position")
 
-                    move = chess.Move.from_uci(
-                        best_move_uci
-                    )
+                    move = chess.Move.from_uci(best_move_uci)
 
                     if move not in board.legal_moves:
                         raise ValueError("Illegal recommended move")
@@ -302,11 +301,18 @@ def prepare_dataset():
                         evaluation
                     )
 
+                    # Existing training data.
                     boards.append(encoded_board)
                     policy_targets.append(policy_index)
                     value_targets.append(value_target)
+
+                    # Position information.
                     fens.append(fen)
-                    source_files.append(path.name)
+
+                    # Original game information.
+                    source_files.append(original_filename)
+                    game_sources.append(source)
+                    game_numbers.append(game_number)
 
                     source_counts[source] = (
                         source_counts.get(source, 0) + 1
@@ -341,8 +347,8 @@ def prepare_dataset():
 
     if not boards:
 
-        print("\nNo valid training positions were found.")
-        print("The existing dataset was not changed.")
+        print("\nNo valid training positions found.")
+        print("Existing dataset was not changed.")
         return
 
     # -----------------------------------------------------
@@ -368,9 +374,19 @@ def prepare_dataset():
         dtype=str
     )
 
-    source_array = np.asarray(
+    source_file_array = np.asarray(
         source_files,
         dtype=str
+    )
+
+    game_source_array = np.asarray(
+        game_sources,
+        dtype=str
+    )
+
+    game_number_array = np.asarray(
+        game_numbers,
+        dtype=np.int64
     )
 
     # -----------------------------------------------------
@@ -387,11 +403,19 @@ def prepare_dataset():
 
             np.savez_compressed(
                 file,
+
+                # Required by train_model.py.
                 boards=boards_array,
                 policy_targets=policy_array,
                 value_targets=value_array,
+
+                # Position information.
                 fens=fen_array,
-                source_files=source_array
+
+                # Original game information.
+                source_files=source_file_array,
+                game_sources=game_source_array,
+                game_numbers=game_number_array
             )
 
         temporary_dataset.replace(OUTPUT_FILE)
@@ -410,17 +434,30 @@ def prepare_dataset():
 
     summary = {
         "project": "Project Zero",
-        "dataset_version": "0.3",
+        "dataset_version": "0.4",
+
         "total_positions": len(boards_array),
         "games_used": games_used,
+
         "analysis_files_read": file_count,
+
         "skipped_games": skipped_games,
         "skipped_positions": skipped_positions,
+
         "sources": source_counts,
         "games_by_source": game_source_counts,
+
         "board_shape": list(boards_array.shape),
         "policy_shape": list(policy_array.shape),
         "value_shape": list(value_array.shape),
+
+        "metadata_fields": [
+            "fens",
+            "source_files",
+            "game_sources",
+            "game_numbers"
+        ],
+
         "dataset_file": str(OUTPUT_FILE)
     }
 
@@ -459,6 +496,7 @@ def prepare_dataset():
 
     print("Games used:", games_used)
     print("Positions:", len(boards_array))
+
     print("Board shape:", boards_array.shape)
     print("Policy targets:", policy_array.shape)
     print("Value targets:", value_array.shape)
@@ -471,7 +509,6 @@ def prepare_dataset():
     for source, count in sorted(
         game_source_counts.items()
     ):
-
         print(f"  {source}: {count}")
 
     print("\nPositions by source:")
@@ -479,7 +516,6 @@ def prepare_dataset():
     for source, count in sorted(
         source_counts.items()
     ):
-
         print(f"  {source}: {count}")
 
     print("\nDataset saved to:", OUTPUT_FILE)
