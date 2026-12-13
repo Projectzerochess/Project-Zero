@@ -1,13 +1,15 @@
 
 """
 Project Zero - Chess GUI
-Version: 0.9
+Version: 1.0
 
 Features:
 - Responsive 2D chessboard
 - Legal move indicators
 - Human vs Project Zero
 - Background AI thinking
+- Configurable AI search depth and thinking time
+- Configurable neural network evaluation
 - Pawn promotion choices
 - Undo and Game History
 - Game replay
@@ -19,6 +21,8 @@ Features:
 - Live GitHub sync status panel
 - Manual GitHub sync button
 - Last successful sync information
+- Persistent settings window
+- Dark and light application themes
 """
 
 import sys
@@ -38,14 +42,15 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
     QHBoxLayout, QVBoxLayout, QGridLayout,
-    QLabel, QPushButton, QListWidget,
+    QFormLayout, QLabel, QPushButton, QListWidget,
     QDialog, QSizePolicy, QSpinBox,
     QComboBox, QProgressBar, QGroupBox,
-    QInputDialog, QMessageBox
+    QInputDialog, QMessageBox, QCheckBox,
+    QDoubleSpinBox, QLineEdit, QDialogButtonBox,
+    QTabWidget, QFileDialog
 )
 
 from project_zero import (
-    choose_ai_move,
     choose_ai_move_time,
     save_game,
     save_battle_game,
@@ -54,6 +59,428 @@ from project_zero import (
 
 from sync_service import SyncService
 from stockfish_config import get_stockfish_path
+from config_manager import get_config_manager
+
+
+# =========================================================
+# CONFIGURATION HELPERS
+# =========================================================
+
+def setting_value(config, section, key, default=None):
+    """Safely read one setting from the configuration manager."""
+
+    try:
+        settings = config.get_all()
+        return settings.get(section, {}).get(key, default)
+    except Exception:
+        return default
+
+
+def save_settings(config, updates):
+    """Update and save settings through ConfigManager."""
+
+    config.update(updates)
+    config.save()
+
+
+# =========================================================
+# SETTINGS WINDOW
+# =========================================================
+
+class SettingsDialog(QDialog):
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+
+        self.config = config
+
+        self.setWindowTitle("Project Zero - Settings")
+        self.resize(620, 650)
+
+        self.create_interface()
+        self.load_current_settings()
+
+    def create_interface(self):
+
+        layout = QVBoxLayout(self)
+
+        title = QLabel("PROJECT ZERO SETTINGS")
+        title.setStyleSheet(
+            "font-size: 22px; font-weight: bold;"
+        )
+
+        subtitle = QLabel(
+            "Configure the chess engine, Stockfish, battles and syncing."
+        )
+        subtitle.setWordWrap(True)
+
+        self.tabs = QTabWidget()
+
+        # -------------------------------------------------
+        # GENERAL TAB
+        # -------------------------------------------------
+
+        general_tab = QWidget()
+        general_form = QFormLayout(general_tab)
+
+        self.theme_input = QComboBox()
+        self.theme_input.addItem("Dark", "dark")
+        self.theme_input.addItem("Light", "light")
+
+        self.confirm_exit_input = QCheckBox(
+            "Ask before closing Project Zero"
+        )
+
+        general_form.addRow("Application theme:", self.theme_input)
+        general_form.addRow(
+            "Exit confirmation:",
+            self.confirm_exit_input
+        )
+
+        self.tabs.addTab(general_tab, "General")
+
+        # -------------------------------------------------
+        # ENGINE TAB
+        # -------------------------------------------------
+
+        engine_tab = QWidget()
+        engine_form = QFormLayout(engine_tab)
+
+        self.search_depth_input = QSpinBox()
+        self.search_depth_input.setRange(1, 8)
+
+        self.thinking_time_input = QDoubleSpinBox()
+        self.thinking_time_input.setRange(0.1, 120.0)
+        self.thinking_time_input.setSingleStep(0.5)
+        self.thinking_time_input.setSuffix(" seconds")
+
+        self.use_neural_input = QCheckBox(
+            "Use the approved neural network"
+        )
+
+        self.neural_weight_input = QDoubleSpinBox()
+        self.neural_weight_input.setRange(0.0, 1.0)
+        self.neural_weight_input.setSingleStep(0.05)
+        self.neural_weight_input.setDecimals(2)
+
+        engine_form.addRow(
+            "Maximum search depth:",
+            self.search_depth_input
+        )
+        engine_form.addRow(
+            "Thinking time per move:",
+            self.thinking_time_input
+        )
+        engine_form.addRow(
+            "Neural network:",
+            self.use_neural_input
+        )
+        engine_form.addRow(
+            "Neural evaluation weight:",
+            self.neural_weight_input
+        )
+
+        self.tabs.addTab(engine_tab, "Chess Engine")
+
+        # -------------------------------------------------
+        # STOCKFISH TAB
+        # -------------------------------------------------
+
+        stockfish_tab = QWidget()
+        stockfish_form = QFormLayout(stockfish_tab)
+
+        self.stockfish_auto_input = QCheckBox(
+            "Automatically detect Stockfish"
+        )
+
+        self.stockfish_path_input = QLineEdit()
+        self.stockfish_path_input.setPlaceholderText(
+            "Optional path to Stockfish executable"
+        )
+
+        browse_button = QPushButton("Browse...")
+        browse_button.clicked.connect(self.browse_stockfish)
+
+        path_layout = QHBoxLayout()
+        path_layout.addWidget(self.stockfish_path_input)
+        path_layout.addWidget(browse_button)
+
+        stockfish_form.addRow(
+            "Automatic detection:",
+            self.stockfish_auto_input
+        )
+        stockfish_form.addRow(
+            "Custom Stockfish path:",
+            path_layout
+        )
+
+        self.tabs.addTab(stockfish_tab, "Stockfish")
+
+        # -------------------------------------------------
+        # ENGINE BATTLE TAB
+        # -------------------------------------------------
+
+        battle_tab = QWidget()
+        battle_form = QFormLayout(battle_tab)
+
+        self.battle_games_input = QSpinBox()
+        self.battle_games_input.setRange(2, 100)
+        self.battle_games_input.setSingleStep(2)
+
+        self.battle_depth_input = QSpinBox()
+        self.battle_depth_input.setRange(1, 8)
+
+        self.battle_time_input = QDoubleSpinBox()
+        self.battle_time_input.setRange(0.1, 120.0)
+        self.battle_time_input.setSingleStep(0.1)
+        self.battle_time_input.setSuffix(" seconds")
+
+        battle_form.addRow(
+            "Maximum battle games:",
+            self.battle_games_input
+        )
+        battle_form.addRow(
+            "Battle search depth:",
+            self.battle_depth_input
+        )
+        battle_form.addRow(
+            "Thinking time per move:",
+            self.battle_time_input
+        )
+
+        self.tabs.addTab(battle_tab, "Engine Battle")
+
+        # -------------------------------------------------
+        # GITHUB TAB
+        # -------------------------------------------------
+
+        github_tab = QWidget()
+        github_form = QFormLayout(github_tab)
+
+        self.github_enabled_input = QCheckBox(
+            "Enable automatic GitHub game syncing"
+        )
+
+        self.github_interval_input = QSpinBox()
+        self.github_interval_input.setRange(60, 86400)
+        self.github_interval_input.setSingleStep(60)
+        self.github_interval_input.setSuffix(" seconds")
+
+        github_form.addRow(
+            "GitHub synchronization:",
+            self.github_enabled_input
+        )
+        github_form.addRow(
+            "Retry interval:",
+            self.github_interval_input
+        )
+
+        self.tabs.addTab(github_tab, "GitHub Sync")
+
+        # -------------------------------------------------
+        # BUTTONS
+        # -------------------------------------------------
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+
+        self.buttons.accepted.connect(self.save_and_close)
+        self.buttons.rejected.connect(self.reject)
+
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addWidget(self.tabs)
+        layout.addWidget(self.buttons)
+
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #181818;
+                color: white;
+            }
+            QTabWidget::pane {
+                border: 1px solid #444;
+            }
+            QTabBar::tab {
+                background: #252525;
+                color: white;
+                padding: 8px;
+            }
+            QTabBar::tab:selected {
+                background: #779556;
+            }
+            QLabel {
+                color: white;
+            }
+            QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {
+                background: #252525;
+                color: white;
+                border: 1px solid #555;
+                padding: 5px;
+            }
+            QCheckBox {
+                color: white;
+            }
+            QPushButton {
+                background: #779556;
+                color: white;
+                padding: 7px;
+                border-radius: 4px;
+            }
+        """)
+
+    def load_current_settings(self):
+
+        self.theme_input.setCurrentIndex(
+            self.theme_input.findData(
+                setting_value(
+                    self.config, "general", "theme", "dark"
+                )
+            )
+        )
+
+        self.confirm_exit_input.setChecked(
+            setting_value(
+                self.config, "general", "confirm_exit", True
+            )
+        )
+
+        self.search_depth_input.setValue(
+            setting_value(
+                self.config, "engine", "search_depth", 2
+            )
+        )
+
+        self.thinking_time_input.setValue(
+            setting_value(
+                self.config,
+                "engine",
+                "thinking_time_seconds",
+                5.0
+            )
+        )
+
+        self.use_neural_input.setChecked(
+            setting_value(
+                self.config, "engine", "use_neural", True
+            )
+        )
+
+        self.neural_weight_input.setValue(
+            setting_value(
+                self.config,
+                "engine",
+                "neural_evaluation_weight",
+                0.25
+            )
+        )
+
+        self.stockfish_auto_input.setChecked(
+            setting_value(
+                self.config, "stockfish", "auto_detect", True
+            )
+        )
+
+        self.stockfish_path_input.setText(
+            setting_value(
+                self.config, "stockfish", "path", None
+            ) or ""
+        )
+
+        self.battle_games_input.setValue(
+            setting_value(
+                self.config, "battle", "games", 10
+            )
+        )
+
+        self.battle_depth_input.setValue(
+            setting_value(
+                self.config, "battle", "search_depth", 2
+            )
+        )
+
+        self.battle_time_input.setValue(
+            setting_value(
+                self.config,
+                "battle",
+                "time_limit_seconds",
+                1.0
+            )
+        )
+
+        self.github_enabled_input.setChecked(
+            setting_value(
+                self.config, "github", "sync_enabled", True
+            )
+        )
+
+        self.github_interval_input.setValue(
+            setting_value(
+                self.config,
+                "github",
+                "sync_interval_seconds",
+                300
+            )
+        )
+
+    def browse_stockfish(self):
+
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Stockfish executable"
+        )
+
+        if filename:
+            self.stockfish_path_input.setText(filename)
+
+    def save_and_close(self):
+
+        updates = {
+            "general": {
+                "theme": self.theme_input.currentData(),
+                "confirm_exit": self.confirm_exit_input.isChecked()
+            },
+            "engine": {
+                "search_depth": self.search_depth_input.value(),
+                "thinking_time_seconds":
+                    self.thinking_time_input.value(),
+                "use_neural": self.use_neural_input.isChecked(),
+                "neural_evaluation_weight":
+                    self.neural_weight_input.value()
+            },
+            "stockfish": {
+                "auto_detect": self.stockfish_auto_input.isChecked(),
+                "path": (
+                    self.stockfish_path_input.text().strip()
+                    or None
+                )
+            },
+            "battle": {
+                "games": self.battle_games_input.value(),
+                "search_depth": self.battle_depth_input.value(),
+                "time_limit_seconds":
+                    self.battle_time_input.value()
+            },
+            "github": {
+                "sync_enabled": self.github_enabled_input.isChecked(),
+                "sync_interval_seconds":
+                    self.github_interval_input.value()
+            }
+        }
+
+        try:
+            save_settings(self.config, updates)
+
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Settings Could Not Be Saved",
+                f"Project Zero could not save your settings:\n\n{error}"
+            )
+            return
+
+        self.accept()
 
 
 # =========================================================
@@ -65,14 +492,42 @@ class AIThinkingWorker(QThread):
     move_ready = Signal(object)
     error_occurred = Signal(str)
 
-    def __init__(self, board):
+    def __init__(
+        self,
+        board,
+        thinking_time,
+        search_depth,
+        use_neural,
+        neural_weight
+    ):
         super().__init__()
+
         self.board_snapshot = board.copy(stack=True)
+        self.thinking_time = thinking_time
+        self.search_depth = search_depth
+        self.use_neural = use_neural
+        self.neural_weight = neural_weight
+
+        self.stop_event = threading.Event()
+
+    def stop(self):
+        self.stop_event.set()
 
     def run(self):
+
         try:
-            move = choose_ai_move(self.board_snapshot)
-            self.move_ready.emit(move)
+            move = choose_ai_move_time(
+                self.board_snapshot,
+                self.thinking_time,
+                self.stop_event,
+                depth=self.search_depth,
+                use_neural=self.use_neural,
+                neural_weight=self.neural_weight
+            )
+
+            if not self.stop_event.is_set():
+                self.move_ready.emit(move)
+
         except Exception as error:
             self.error_occurred.emit(str(error))
 
@@ -94,7 +549,10 @@ class EngineBattleWorker(QThread):
         max_games,
         target_wins,
         thinking_time,
-        stockfish_path="stockfish"
+        stockfish_path="stockfish",
+        search_depth=2,
+        use_neural=True,
+        neural_weight=0.25
     ):
         super().__init__()
 
@@ -102,6 +560,10 @@ class EngineBattleWorker(QThread):
         self.target_wins = target_wins
         self.thinking_time = thinking_time
         self.stockfish_path = stockfish_path
+
+        self.search_depth = search_depth
+        self.use_neural = use_neural
+        self.neural_weight = neural_weight
 
         self.stop_event = threading.Event()
 
@@ -114,6 +576,7 @@ class EngineBattleWorker(QThread):
         self.stop_event.set()
 
     def run(self):
+
         engine = None
 
         try:
@@ -132,6 +595,7 @@ class EngineBattleWorker(QThread):
                 and self.pz_wins < self.target_wins
                 and not self.stop_event.is_set()
             ):
+
                 board = chess.Board()
 
                 pz_color = (
@@ -150,18 +614,25 @@ class EngineBattleWorker(QThread):
                         break
 
                     if board.turn == pz_color:
+
                         move = choose_ai_move_time(
                             board,
                             self.thinking_time,
-                            self.stop_event
+                            self.stop_event,
+                            depth=self.search_depth,
+                            use_neural=self.use_neural,
+                            neural_weight=self.neural_weight
                         )
+
                     else:
+
                         result = engine.play(
                             board,
                             chess.engine.Limit(
                                 time=self.thinking_time
                             )
                         )
+
                         move = result.move
 
                     if self.stop_event.is_set() or move is None:
@@ -181,6 +652,7 @@ class EngineBattleWorker(QThread):
 
                 if result == "1/2-1/2":
                     self.draws += 1
+
                 elif (
                     result == "1-0"
                     and pz_color == chess.WHITE
@@ -189,6 +661,7 @@ class EngineBattleWorker(QThread):
                     and pz_color == chess.BLACK
                 ):
                     self.pz_wins += 1
+
                 else:
                     self.stockfish_wins += 1
 
@@ -213,22 +686,27 @@ class EngineBattleWorker(QThread):
 
             if self.stop_event.is_set():
                 reason = "Battle manually stopped."
+
             elif self.pz_wins >= self.target_wins:
                 reason = "Project Zero reached its win target."
+
             elif self.games >= self.max_games:
                 reason = "Maximum number of games reached."
+
             else:
                 reason = "Battle finished."
 
             self.battle_done.emit(reason)
 
         except Exception as error:
+
             self.error_occurred.emit(str(error))
             self.battle_done.emit(
                 "Battle stopped because of an error."
             )
 
         finally:
+
             if engine is not None:
                 try:
                     engine.quit()
@@ -264,6 +742,7 @@ class ChessBoard(QWidget):
 
         for row in range(8):
             for col in range(8):
+
                 button = QPushButton()
 
                 button.setSizePolicy(
@@ -282,6 +761,7 @@ class ChessBoard(QWidget):
         self.update_board()
 
     def create_piece_icon(self, symbol):
+
         piece = chess.Piece.from_symbol(symbol)
         svg = chess.svg.piece(piece, size=120)
 
@@ -299,6 +779,7 @@ class ChessBoard(QWidget):
         return QIcon(pixmap)
 
     def resizeEvent(self, event):
+
         super().resizeEvent(event)
 
         square_size = max(
@@ -312,6 +793,7 @@ class ChessBoard(QWidget):
             button.setIconSize(QSize(icon_size, icon_size))
 
     def set_position(self, board):
+
         self.board = board.copy()
         self.selected_square = None
         self.update_board()
@@ -325,6 +807,7 @@ class ChessBoard(QWidget):
         piece = self.board.piece_at(square)
 
         if self.selected_square is None:
+
             if piece and piece.color == self.board.turn:
                 self.selected_square = square
 
@@ -332,6 +815,7 @@ class ChessBoard(QWidget):
             return
 
         if square == self.selected_square:
+
             self.selected_square = None
             self.update_board()
             return
@@ -347,6 +831,7 @@ class ChessBoard(QWidget):
             and selected_piece.piece_type == chess.PAWN
             and chess.square_rank(square) in (0, 7)
         ):
+
             choices = ["Queen", "Rook", "Bishop", "Knight"]
 
             choice, accepted = QInputDialog.getItem(
@@ -373,9 +858,12 @@ class ChessBoard(QWidget):
             move.promotion = promotion_pieces[choice]
 
         if move in self.board.legal_moves:
+
             self.selected_square = None
             self.on_move(move)
+
         else:
+
             if piece and piece.color == self.board.turn:
                 self.selected_square = square
             else:
@@ -388,6 +876,7 @@ class ChessBoard(QWidget):
         legal_targets = set()
 
         if self.selected_square is not None:
+
             legal_targets = {
                 move.to_square
                 for move in self.board.legal_moves
@@ -396,6 +885,7 @@ class ChessBoard(QWidget):
 
         for row in range(8):
             for col in range(8):
+
                 square = chess.square(col, 7 - row)
                 piece = self.board.piece_at(square)
                 button = self.buttons[(row, col)]
@@ -411,14 +901,19 @@ class ChessBoard(QWidget):
                     color = "#F6F669"
 
                 if piece:
+
                     button.setIcon(
                         self.piece_icons[piece.symbol()]
                     )
                     button.setText("")
+
                 elif square in legal_targets:
+
                     button.setIcon(QIcon())
                     button.setText("•")
+
                 else:
+
                     button.setIcon(QIcon())
                     button.setText("")
 
@@ -460,6 +955,7 @@ class BoardArea(QWidget):
         )
 
     def resizeEvent(self, event):
+
         super().resizeEvent(event)
 
         side = min(self.width(), self.height())
@@ -509,6 +1005,7 @@ class ReplayWindow(QDialog):
         replay_board = self.states[0]
 
         for move in self.game.mainline_moves():
+
             number = replay_board.fullmove_number
             notation = replay_board.san(move)
 
@@ -557,10 +1054,12 @@ class ReplayWindow(QDialog):
         """)
 
     def show_move(self, row):
+
         self.current_index = 0 if row < 0 else row + 1
         self.update_replay()
 
     def update_replay(self):
+
         self.board_widget.set_position(
             self.states[self.current_index]
         )
@@ -573,7 +1072,9 @@ class ReplayWindow(QDialog):
             )
 
     def previous_move(self):
+
         if self.current_index > 0:
+
             self.current_index -= 1
 
             self.move_list.blockSignals(True)
@@ -585,7 +1086,9 @@ class ReplayWindow(QDialog):
             self.update_replay()
 
     def next_move(self):
+
         if self.current_index < len(self.states) - 1:
+
             self.current_index += 1
 
             self.move_list.blockSignals(True)
@@ -681,13 +1184,19 @@ class GameHistoryDialog(QDialog):
             self.game_list.addItem("No saved games yet.")
             return
 
-        files = sorted(
-            self.games_folder.rglob("*.pgn"),
-            key=lambda path: path.stat().st_mtime,
+        files = list(self.games_folder.rglob("*.pgn"))
+
+        files.sort(
+            key=lambda path: (
+                path.stat().st_mtime
+                if path.exists()
+                else 0
+            ),
             reverse=True
         )
 
         for path in files:
+
             try:
                 with path.open("r", encoding="utf-8") as file:
                     game = chess.pgn.read_game(file)
@@ -738,6 +1247,7 @@ class GameHistoryDialog(QDialog):
         board = game.board()
 
         for move in game.mainline_moves():
+
             number = board.fullmove_number
             notation = board.san(move)
 
@@ -772,6 +1282,8 @@ class ProjectZero(QMainWindow):
     def __init__(self):
         super().__init__()
 
+        self.config = get_config_manager()
+
         self.setWindowTitle("Project Zero")
         self.resize(1200, 850)
         self.setMinimumSize(950, 700)
@@ -783,50 +1295,219 @@ class ProjectZero(QMainWindow):
         self.ai_worker = None
         self.sync_service = None
 
-        # Start background GitHub syncing.
-        try:
-            self.sync_service = SyncService()
-            self.sync_service.start()
-
-            print("Project Zero: GitHub sync service started.")
-
-        except Exception as error:
-            print(
-                "Project Zero: GitHub sync could not start:",
-                error
-            )
-
         self.create_interface()
+        self.apply_theme()
+
+        self.start_sync_service()
         self.update_neural_status()
 
-        # Refresh GitHub status once per second.
         self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(
             self.update_sync_status
         )
         self.sync_timer.start(1000)
 
-        # Show the initial sync status.
         self.update_sync_status()
 
     # -----------------------------------------------------
-    # GITHUB SYNC STATUS
+    # SETTINGS
     # -----------------------------------------------------
 
+    def open_settings(self):
+
+        if (
+            self.ai_worker is not None
+            or (
+                self.battle_worker is not None
+                and self.battle_worker.isRunning()
+            )
+        ):
+            QMessageBox.information(
+                self,
+                "Settings Unavailable",
+                "Please finish or stop the current AI operation "
+                "before changing settings."
+            )
+            return
+
+        dialog = SettingsDialog(self.config, self)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+
+            self.apply_theme()
+            self.update_neural_status()
+
+            self.start_sync_service()
+            self.update_sync_status()
+
+            games = setting_value(
+                self.config, "battle", "games", 10
+            )
+
+            self.max_games_input.setValue(games)
+
+            self.target_wins_input.setValue(
+                max(1, games // 5)
+            )
+
+            self.thinking_time_input.setCurrentIndex(
+                self.thinking_time_input.findData(
+                    setting_value(
+                        self.config,
+                        "battle",
+                        "time_limit_seconds",
+                        1.0
+                    )
+                )
+            )
+
+            self.status.setText("Settings saved.")
+
+    def apply_theme(self):
+
+        theme = setting_value(
+            self.config, "general", "theme", "dark"
+        )
+
+        if theme == "light":
+
+            self.centralWidget().setStyleSheet("""
+                QWidget {
+                    background-color: #eeeeee;
+                    color: #202020;
+                }
+                QGroupBox {
+                    color: #202020;
+                    font-weight: bold;
+                    border: 1px solid #bbbbbb;
+                    border-radius: 5px;
+                    margin-top: 8px;
+                    padding-top: 8px;
+                }
+                QSpinBox, QComboBox, QDoubleSpinBox {
+                    background: white;
+                    color: #202020;
+                    border: 1px solid #bbbbbb;
+                    padding: 5px;
+                }
+                QListWidget {
+                    background: white;
+                    color: #202020;
+                    border: 1px solid #bbbbbb;
+                }
+                QProgressBar {
+                    background: white;
+                    color: #202020;
+                    border: 1px solid #bbbbbb;
+                    text-align: center;
+                }
+                QProgressBar::chunk {
+                    background-color: #779556;
+                }
+            """)
+
+            self.status.setStyleSheet("color: #202020;")
+            self.battle_stats.setStyleSheet("color: #202020;")
+
+        else:
+
+            self.centralWidget().setStyleSheet("""
+                QWidget {
+                    background-color: #181818;
+                    color: white;
+                }
+                QGroupBox {
+                    color: white;
+                    font-weight: bold;
+                    border: 1px solid #444;
+                    border-radius: 5px;
+                    margin-top: 8px;
+                    padding-top: 8px;
+                }
+                QSpinBox, QComboBox, QDoubleSpinBox {
+                    background: #252525;
+                    color: white;
+                    border: 1px solid #555;
+                    padding: 5px;
+                }
+                QProgressBar {
+                    background: #252525;
+                    color: white;
+                    border: 1px solid #444;
+                    text-align: center;
+                }
+                QProgressBar::chunk {
+                    background-color: #779556;
+                }
+            """)
+
+            self.status.setStyleSheet(
+                "color: white; font-size: 16px;"
+            )
+            self.battle_stats.setStyleSheet(
+                "color: white; font-size: 12px;"
+            )
+
+    # -----------------------------------------------------
+    # GITHUB SYNC SERVICE
+    # -----------------------------------------------------
+
+    def start_sync_service(self):
+
+        if self.sync_service is not None:
+
+            self.sync_service.stop()
+            self.sync_service = None
+
+        enabled = setting_value(
+            self.config, "github", "sync_enabled", True
+        )
+
+        if not enabled:
+            print("Project Zero: GitHub syncing disabled in settings.")
+            return
+
+        interval = setting_value(
+            self.config,
+            "github",
+            "sync_interval_seconds",
+            300
+        )
+
+        try:
+
+            self.sync_service = SyncService(
+                retry_interval=interval
+            )
+
+            self.sync_service.start()
+
+            print(
+                "Project Zero: GitHub sync service started."
+            )
+
+        except Exception as error:
+
+            self.sync_service = None
+
+            print(
+                "Project Zero: GitHub sync could not start:",
+                error
+            )
+
     def request_github_sync(self):
-        """Request an immediate sync without blocking the GUI."""
 
         if self.sync_service is not None:
             self.sync_service.trigger()
-            self.update_sync_status()
 
     def sync_now(self):
-        """Manually request GitHub synchronization."""
 
         if self.sync_service is None:
+
             self.sync_status.setText(
-                "GitHub Sync: Service unavailable"
+                "GitHub Sync: Disabled"
             )
+
             return
 
         self.sync_service.trigger()
@@ -840,33 +1521,51 @@ class ProjectZero(QMainWindow):
         self.update_sync_status()
 
     def update_sync_status(self):
-        """Read sync service status and update GUI labels."""
 
         if not hasattr(self, "sync_status"):
             return
 
         if self.sync_service is None:
-            self.sync_status.setText(
-                "GitHub Sync: Unavailable"
+
+            enabled = setting_value(
+                self.config, "github", "sync_enabled", True
             )
+
+            if enabled:
+                message = "Service unavailable"
+                details = "The sync service could not start."
+            else:
+                message = "Disabled in settings"
+                details = (
+                    "Local chess games still work. "
+                    "Enable GitHub syncing in Settings to use it."
+                )
+
+            self.sync_status.setText(
+                f"GitHub Sync: {message}"
+            )
+
             self.sync_last_sync.setText(
                 "Last successful sync: Unknown"
             )
-            self.sync_details.setText(
-                "The sync service could not start."
-            )
-            self.sync_button.setEnabled(False)
+
+            self.sync_details.setText(details)
+            self.sync_button.setEnabled(enabled)
+
             return
 
         try:
             information = self.sync_service.get_status()
 
         except Exception as error:
+
             self.sync_status.setText(
                 "GitHub Sync: Status unavailable"
             )
+
             self.sync_details.setText(str(error))
             self.sync_button.setEnabled(False)
+
             return
 
         status = information.get("status", "unknown")
@@ -892,47 +1591,56 @@ class ProjectZero(QMainWindow):
         )
 
         if last_sync:
+
             self.sync_last_sync.setText(
                 f"Last successful sync: {last_sync}"
             )
+
         else:
+
             self.sync_last_sync.setText(
                 "Last successful sync: Not yet"
             )
 
         if status == "failed" and last_error:
+
             self.sync_details.setText(
                 f"Error: {last_error}"
             )
+
             self.sync_details.setToolTip(last_error)
 
         elif status == "disabled":
+
             self.sync_details.setText(
                 "Local chess games still work. "
                 "Configure GitHub credentials to enable syncing."
             )
 
         elif status == "syncing":
+
             self.sync_details.setText(
                 "Uploading and downloading saved games..."
             )
 
         elif status == "successful":
+
             self.sync_details.setText(
                 "Your GitHub game synchronization is working."
             )
 
         elif status == "starting":
+
             self.sync_details.setText(
                 "Starting the synchronization service..."
             )
 
         else:
+
             self.sync_details.setText(
                 "GitHub synchronization is waiting."
             )
 
-        # Allow another manual request unless currently syncing.
         self.sync_button.setEnabled(
             status not in ("syncing", "starting")
         )
@@ -943,13 +1651,28 @@ class ProjectZero(QMainWindow):
 
     def update_neural_status(self):
 
+        enabled = setting_value(
+            self.config, "engine", "use_neural", True
+        )
+
+        if not enabled:
+
+            self.neural_status.setText(
+                "Neural Network: Disabled in settings\n"
+                "Using traditional chess evaluation."
+            )
+
+            return
+
         neural_engine = get_neural_engine()
 
         if neural_engine is None:
+
             self.neural_status.setText(
                 "Neural Network: Not available\n"
                 "Using traditional chess evaluation."
             )
+
             return
 
         self.neural_status.setText(
@@ -1007,7 +1730,7 @@ class ProjectZero(QMainWindow):
             }
         """)
 
-        # GitHub synchronization panel.
+        # GitHub panel.
         sync_group = QGroupBox("GITHUB SYNC")
         sync_layout = QVBoxLayout(sync_group)
 
@@ -1078,11 +1801,16 @@ class ProjectZero(QMainWindow):
         self.undo_button = QPushButton("Undo Move")
         self.undo_button.clicked.connect(self.undo_move)
 
+        self.settings_button = QPushButton("Settings")
+        self.settings_button.clicked.connect(self.open_settings)
+
         for button in (
             self.new_game_button,
             game_history,
-            self.undo_button
+            self.undo_button,
+            self.settings_button
         ):
+
             self.style_button(button)
             side.addWidget(button)
 
@@ -1105,8 +1833,13 @@ class ProjectZero(QMainWindow):
         battle_layout.addWidget(QLabel("Maximum games:"))
 
         self.max_games_input = QSpinBox()
-        self.max_games_input.setRange(1, 100000)
-        self.max_games_input.setValue(1000)
+        self.max_games_input.setRange(2, 100)
+        self.max_games_input.setSingleStep(2)
+        self.max_games_input.setValue(
+            setting_value(
+                self.config, "battle", "games", 10
+            )
+        )
         battle_layout.addWidget(self.max_games_input)
 
         battle_layout.addWidget(
@@ -1114,8 +1847,15 @@ class ProjectZero(QMainWindow):
         )
 
         self.target_wins_input = QSpinBox()
-        self.target_wins_input.setRange(1, 100000)
-        self.target_wins_input.setValue(200)
+        self.target_wins_input.setRange(1, 100)
+        self.target_wins_input.setValue(
+            max(
+                1,
+                setting_value(
+                    self.config, "battle", "games", 10
+                ) // 5
+            )
+        )
         battle_layout.addWidget(self.target_wins_input)
 
         battle_layout.addWidget(
@@ -1124,17 +1864,33 @@ class ProjectZero(QMainWindow):
 
         self.thinking_time_input = QComboBox()
 
-        for value in (0.1, 0.25, 0.5, 1.0, 2.0):
+        configured_time = setting_value(
+            self.config,
+            "battle",
+            "time_limit_seconds",
+            1.0
+        )
+
+        time_values = [0.1, 0.25, 0.5, 1.0, 2.0]
+
+        if configured_time not in time_values:
+            time_values.append(configured_time)
+
+        for value in sorted(time_values):
+
             self.thinking_time_input.addItem(
                 f"{value:g} seconds",
                 value
             )
 
-        self.thinking_time_input.setCurrentIndex(2)
+        self.thinking_time_input.setCurrentIndex(
+            self.thinking_time_input.findData(configured_time)
+        )
+
         battle_layout.addWidget(self.thinking_time_input)
 
         self.battle_progress = QProgressBar()
-        self.battle_progress.setRange(0, 1000)
+        self.battle_progress.setRange(0, 100)
         self.battle_progress.setValue(0)
         battle_layout.addWidget(self.battle_progress)
 
@@ -1164,36 +1920,6 @@ class ProjectZero(QMainWindow):
 
         side.addWidget(battle_group)
         main.addLayout(side, 1)
-
-        central.setStyleSheet("""
-            QWidget {
-                background-color: #181818;
-                color: white;
-            }
-            QGroupBox {
-                color: white;
-                font-weight: bold;
-                border: 1px solid #444;
-                border-radius: 5px;
-                margin-top: 8px;
-                padding-top: 8px;
-            }
-            QSpinBox, QComboBox {
-                background: #252525;
-                color: white;
-                border: 1px solid #555;
-                padding: 5px;
-            }
-            QProgressBar {
-                background: #252525;
-                color: white;
-                border: 1px solid #444;
-                text-align: center;
-            }
-            QProgressBar::chunk {
-                background-color: #779556;
-            }
-        """)
 
     def style_button(self, button):
 
@@ -1264,8 +1990,35 @@ class ProjectZero(QMainWindow):
         self.chess_board.interactive = False
         self.new_game_button.setEnabled(False)
         self.undo_button.setEnabled(False)
+        self.settings_button.setEnabled(False)
 
-        self.ai_worker = AIThinkingWorker(self.board)
+        self.ai_worker = AIThinkingWorker(
+            self.board,
+            setting_value(
+                self.config,
+                "engine",
+                "thinking_time_seconds",
+                5.0
+            ),
+            setting_value(
+                self.config,
+                "engine",
+                "search_depth",
+                2
+            ),
+            setting_value(
+                self.config,
+                "engine",
+                "use_neural",
+                True
+            ),
+            setting_value(
+                self.config,
+                "engine",
+                "neural_evaluation_weight",
+                0.25
+            )
+        )
 
         self.ai_worker.move_ready.connect(
             self.ai_move_ready
@@ -1284,18 +2037,22 @@ class ProjectZero(QMainWindow):
     def ai_move_ready(self, ai_move):
 
         if ai_move is None:
+
             if self.board.is_game_over(claim_draw=True):
                 self.finish_game()
             else:
                 self.status.setText(
                     "Project Zero could not find a move."
                 )
+
             return
 
         if ai_move not in self.board.legal_moves:
+
             self.status.setText(
                 "Project Zero returned an invalid move."
             )
+
             return
 
         number = self.board.fullmove_number
@@ -1331,6 +2088,7 @@ class ProjectZero(QMainWindow):
         self.chess_board.interactive = can_play
         self.new_game_button.setEnabled(True)
         self.undo_button.setEnabled(True)
+        self.settings_button.setEnabled(True)
 
         self.refresh_board()
 
@@ -1349,6 +2107,7 @@ class ProjectZero(QMainWindow):
         self.status.setText(f"Game over — {result}")
 
         if not self.game_saved:
+
             save_game(self.board, result)
             self.game_saved = True
             self.request_github_sync()
@@ -1378,11 +2137,14 @@ class ProjectZero(QMainWindow):
             return
 
         if self.board.turn == chess.WHITE:
+
             self.board.pop()
 
             if self.board.move_stack:
                 self.board.pop()
+
         else:
+
             self.board.pop()
 
         self.history.clear()
@@ -1390,6 +2152,7 @@ class ProjectZero(QMainWindow):
         replay = chess.Board()
 
         for move in self.board.move_stack:
+
             number = replay.fullmove_number
             san = replay.san(move)
 
@@ -1409,8 +2172,44 @@ class ProjectZero(QMainWindow):
         self.refresh_board()
 
     def open_game_history(self):
+
         dialog = GameHistoryDialog(self)
         dialog.exec()
+
+    # -----------------------------------------------------
+    # STOCKFISH PATH
+    # -----------------------------------------------------
+
+    def resolve_stockfish_path(self):
+
+        custom_path = setting_value(
+            self.config,
+            "stockfish",
+            "path",
+            None
+        )
+
+        auto_detect = setting_value(
+            self.config,
+            "stockfish",
+            "auto_detect",
+            True
+        )
+
+        if custom_path:
+
+            custom_file = Path(custom_path).expanduser()
+
+            if custom_file.is_file():
+                return str(custom_file)
+
+            if not auto_detect:
+                return None
+
+        if auto_detect:
+            return get_stockfish_path()
+
+        return None
 
     # -----------------------------------------------------
     # ENGINE BATTLE CONTROLS
@@ -1424,9 +2223,10 @@ class ProjectZero(QMainWindow):
         ):
             return
 
-        stockfish_path = get_stockfish_path()
+        stockfish_path = self.resolve_stockfish_path()
 
         if stockfish_path is None:
+
             self.battle_status.setText(
                 "Stockfish was not found."
             )
@@ -1435,14 +2235,34 @@ class ProjectZero(QMainWindow):
                 self,
                 "Stockfish Not Found",
                 "Project Zero could not find Stockfish.\n\n"
-                "Please install Stockfish or configure "
-                "its location before starting an Engine Battle."
+                "Install Stockfish or configure its location "
+                "in Settings before starting an Engine Battle."
             )
+
             return
 
         max_games = self.max_games_input.value()
-        target_wins = self.target_wins_input.value()
+        target_wins = min(
+            self.target_wins_input.value(),
+            max_games
+        )
+
         thinking_time = self.thinking_time_input.currentData()
+
+        search_depth = setting_value(
+            self.config, "battle", "search_depth", 2
+        )
+
+        use_neural = setting_value(
+            self.config, "engine", "use_neural", True
+        )
+
+        neural_weight = setting_value(
+            self.config,
+            "engine",
+            "neural_evaluation_weight",
+            0.25
+        )
 
         self.battle_progress.setMaximum(max_games)
         self.battle_progress.setValue(0)
@@ -1462,12 +2282,16 @@ class ProjectZero(QMainWindow):
         self.max_games_input.setEnabled(False)
         self.target_wins_input.setEnabled(False)
         self.thinking_time_input.setEnabled(False)
+        self.settings_button.setEnabled(False)
 
         self.battle_worker = EngineBattleWorker(
             max_games,
             target_wins,
             thinking_time,
-            stockfish_path
+            stockfish_path,
+            search_depth,
+            use_neural,
+            neural_weight
         )
 
         self.battle_worker.status_changed.connect(
@@ -1498,6 +2322,7 @@ class ProjectZero(QMainWindow):
             self.battle_worker is not None
             and self.battle_worker.isRunning()
         ):
+
             self.battle_status.setText(
                 "Stopping battle safely..."
             )
@@ -1534,6 +2359,7 @@ class ProjectZero(QMainWindow):
         )
 
     def battle_error(self, message):
+
         self.battle_status.setText(
             f"Engine Battle error: {message}"
         )
@@ -1548,6 +2374,7 @@ class ProjectZero(QMainWindow):
         self.max_games_input.setEnabled(True)
         self.target_wins_input.setEnabled(True)
         self.thinking_time_input.setEnabled(True)
+        self.settings_button.setEnabled(True)
 
         if self.battle_worker is not None:
             self.battle_worker.wait()
@@ -1558,16 +2385,41 @@ class ProjectZero(QMainWindow):
 
     def closeEvent(self, event):
 
+        confirm_exit = setting_value(
+            self.config,
+            "general",
+            "confirm_exit",
+            True
+        )
+
+        if confirm_exit:
+
+            answer = QMessageBox.question(
+                self,
+                "Exit Project Zero",
+                "Are you sure you want to close Project Zero?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
         if hasattr(self, "sync_timer"):
             self.sync_timer.stop()
 
         if self.ai_worker is not None:
+
+            self.ai_worker.stop()
             self.ai_worker.wait()
 
         if (
             self.battle_worker is not None
             and self.battle_worker.isRunning()
         ):
+
             self.battle_worker.stop()
             self.battle_worker.wait()
 
