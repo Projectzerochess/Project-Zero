@@ -1,16 +1,18 @@
 
 """
 Project Zero - Chess AI
-Version: 0.5
+Version: 0.6
 
-Neural network integration with:
+Features:
 - Minimax search
 - Alpha-beta pruning
 - Iterative deepening
 - Timed search and cancellation
-- Neural network position evaluation
+- Configurable search depth
+- Configurable neural evaluation
+- Configurable neural evaluation weight
 - Neural policy move ordering
-- Automatic fallback to the original engine
+- Automatic fallback to traditional evaluation
 - PGN saving for human games and Stockfish battles
 """
 
@@ -26,9 +28,9 @@ except ImportError:
     raise SystemExit
 
 
-# --------------------------------------------------
+# =========================================================
 # SETTINGS
-# --------------------------------------------------
+# =========================================================
 
 PIECE_VALUES = {
     chess.PAWN: 100,
@@ -41,19 +43,31 @@ PIECE_VALUES = {
 
 SEARCH_DEPTH = 2
 MATE_SCORE = 100000
-
-# How much influence the neural network has on evaluation.
-# 0.0 = traditional evaluation only.
-# 1.0 = neural evaluation only.
 NEURAL_EVALUATION_WEIGHT = 0.25
 
 _neural_engine = None
 _neural_engine_attempted = False
 
 
-# --------------------------------------------------
+def normalise_depth(depth):
+    """Keep search depth within a safe range."""
+    try:
+        return max(1, min(8, int(depth)))
+    except (TypeError, ValueError):
+        return SEARCH_DEPTH
+
+
+def normalise_neural_weight(weight):
+    """Keep neural evaluation weight between zero and one."""
+    try:
+        return max(0.0, min(1.0, float(weight)))
+    except (TypeError, ValueError):
+        return NEURAL_EVALUATION_WEIGHT
+
+
+# =========================================================
 # NEURAL NETWORK CONNECTION
-# --------------------------------------------------
+# =========================================================
 
 def get_neural_engine():
     """Load the approved neural engine once, when available."""
@@ -74,9 +88,7 @@ def get_neural_engine():
             _neural_engine = engine
             print("Project Zero: Neural evaluation enabled.")
         else:
-            print(
-                "Project Zero: Using traditional evaluation."
-            )
+            print("Project Zero: Using traditional evaluation.")
 
     except Exception as error:
         _neural_engine = None
@@ -99,9 +111,9 @@ def reload_neural_engine():
     return get_neural_engine()
 
 
-# --------------------------------------------------
-# TRADITIONAL POSITION EVALUATION
-# --------------------------------------------------
+# =========================================================
+# POSITION EVALUATION
+# =========================================================
 
 def evaluate_material(board):
     """Evaluate material and centre control from White's perspective."""
@@ -133,13 +145,16 @@ def evaluate_material(board):
     return score
 
 
-def evaluate_board(board, use_neural=True):
+def evaluate_board(
+    board,
+    use_neural=True,
+    neural_weight=None
+):
     """
     Evaluate a position from White's perspective.
 
-    Terminal positions always use the chess rules.
-    Non-terminal positions can combine material evaluation
-    with the neural network's value prediction.
+    Neural evaluation can be disabled independently of
+    whether an approved neural model is installed.
     """
 
     outcome = board.outcome(claim_draw=True)
@@ -159,6 +174,15 @@ def evaluate_board(board, use_neural=True):
     if not use_neural:
         return material_score
 
+    weight = normalise_neural_weight(
+        NEURAL_EVALUATION_WEIGHT
+        if neural_weight is None
+        else neural_weight
+    )
+
+    if weight <= 0:
+        return material_score
+
     neural_engine = get_neural_engine()
 
     if neural_engine is None:
@@ -170,10 +194,7 @@ def evaluate_board(board, use_neural=True):
         if neural_value is None:
             return material_score
 
-        # The neural network value is from White's perspective.
         neural_score = float(neural_value) * 400
-
-        weight = NEURAL_EVALUATION_WEIGHT
 
         return (
             material_score * (1.0 - weight)
@@ -181,13 +202,12 @@ def evaluate_board(board, use_neural=True):
         )
 
     except Exception:
-        # Never let a neural network error stop the chess engine.
         return material_score
 
 
-# --------------------------------------------------
+# =========================================================
 # MOVE ORDERING
-# --------------------------------------------------
+# =========================================================
 
 def ordered_moves(board):
     """Try promotions, captures and checks first."""
@@ -206,11 +226,7 @@ def ordered_moves(board):
 
 
 def neural_ordered_moves(board, moves):
-    """
-    Use neural policy predictions to order legal moves.
-
-    This changes search order, not move legality.
-    """
+    """Use neural policy predictions to order legal moves."""
     neural_engine = get_neural_engine()
 
     if neural_engine is None:
@@ -224,7 +240,6 @@ def neural_ordered_moves(board, moves):
         if policy is None:
             return moves
 
-        # Preserve the traditional ordering as a tie-breaker.
         scores = {}
 
         for move in moves:
@@ -241,14 +256,36 @@ def neural_ordered_moves(board, moves):
         return moves
 
 
-# --------------------------------------------------
-# MINIMAX SEARCH
-# --------------------------------------------------
+def prepare_moves(board, use_neural=True):
+    """Prepare legal moves with optional neural ordering."""
+    moves = ordered_moves(board)
 
-def minimax(board, depth, alpha, beta):
+    if use_neural and moves:
+        return neural_ordered_moves(board, moves)
+
+    return moves
+
+
+# =========================================================
+# MINIMAX SEARCH
+# =========================================================
+
+def minimax(
+    board,
+    depth,
+    alpha,
+    beta,
+    use_neural=True,
+    neural_weight=None
+):
     """Minimax search with alpha-beta pruning."""
+
     if board.is_game_over(claim_draw=True) or depth <= 0:
-        return evaluate_board(board)
+        return evaluate_board(
+            board,
+            use_neural,
+            neural_weight
+        )
 
     moves = ordered_moves(board)
 
@@ -263,7 +300,9 @@ def minimax(board, depth, alpha, beta):
                     board,
                     depth - 1,
                     alpha,
-                    beta
+                    beta,
+                    use_neural,
+                    neural_weight
                 )
             finally:
                 board.pop()
@@ -286,7 +325,9 @@ def minimax(board, depth, alpha, beta):
                 board,
                 depth - 1,
                 alpha,
-                beta
+                beta,
+                use_neural,
+                neural_weight
             )
         finally:
             board.pop()
@@ -300,12 +341,18 @@ def minimax(board, depth, alpha, beta):
     return best_score
 
 
-# --------------------------------------------------
+# =========================================================
 # CHOOSE AI MOVE
-# --------------------------------------------------
+# =========================================================
 
-def choose_ai_move(board, depth=SEARCH_DEPTH):
-    """Choose the best legal move using neural-guided minimax."""
+def choose_ai_move(
+    board,
+    depth=SEARCH_DEPTH,
+    use_neural=True,
+    neural_weight=None
+):
+    """Choose the best legal move using configurable minimax."""
+
     if board.is_game_over(claim_draw=True):
         return None
 
@@ -314,11 +361,13 @@ def choose_ai_move(board, depth=SEARCH_DEPTH):
     if not legal_moves:
         return None
 
-    # Neural policy helps choose which moves to search first.
-    legal_moves = neural_ordered_moves(
-        board,
-        legal_moves
-    )
+    depth = normalise_depth(depth)
+
+    if use_neural:
+        legal_moves = neural_ordered_moves(
+            board,
+            legal_moves
+        )
 
     best_move = None
 
@@ -333,7 +382,9 @@ def choose_ai_move(board, depth=SEARCH_DEPTH):
                     board,
                     depth - 1,
                     -float("inf"),
-                    float("inf")
+                    float("inf"),
+                    use_neural,
+                    neural_weight
                 )
             finally:
                 board.pop()
@@ -353,7 +404,9 @@ def choose_ai_move(board, depth=SEARCH_DEPTH):
                     board,
                     depth - 1,
                     -float("inf"),
-                    float("inf")
+                    float("inf"),
+                    use_neural,
+                    neural_weight
                 )
             finally:
                 board.pop()
@@ -365,15 +418,16 @@ def choose_ai_move(board, depth=SEARCH_DEPTH):
     return best_move
 
 
-# --------------------------------------------------
+# =========================================================
 # TIMED SEARCH
-# --------------------------------------------------
+# =========================================================
 
 class SearchTimeout(Exception):
     """Raised when a timed search reaches its deadline or is cancelled."""
 
 
 def _check_search_time(deadline, stop_event=None):
+
     if stop_event is not None and stop_event.is_set():
         raise SearchTimeout
 
@@ -387,14 +441,20 @@ def _minimax_timed(
     alpha,
     beta,
     deadline,
-    stop_event=None
+    stop_event=None,
+    use_neural=True,
+    neural_weight=None
 ):
     """Minimax search with time and cancellation checks."""
 
     _check_search_time(deadline, stop_event)
 
     if board.is_game_over(claim_draw=True) or depth <= 0:
-        return evaluate_board(board)
+        return evaluate_board(
+            board,
+            use_neural,
+            neural_weight
+        )
 
     moves = ordered_moves(board)
 
@@ -413,7 +473,9 @@ def _minimax_timed(
                     alpha,
                     beta,
                     deadline,
-                    stop_event
+                    stop_event,
+                    use_neural,
+                    neural_weight
                 )
             finally:
                 board.pop()
@@ -440,7 +502,9 @@ def _minimax_timed(
                 alpha,
                 beta,
                 deadline,
-                stop_event
+                stop_event,
+                use_neural,
+                neural_weight
             )
         finally:
             board.pop()
@@ -454,12 +518,20 @@ def _minimax_timed(
     return best_score
 
 
-def choose_ai_move_time(board, time_limit, stop_event=None):
+def choose_ai_move_time(
+    board,
+    time_limit,
+    stop_event=None,
+    depth=8,
+    use_neural=True,
+    neural_weight=None
+):
     """
     Choose a move using iterative deepening.
 
-    Uses the last fully completed search depth.
-    A legal fallback move is always available.
+    Stops at the time limit, cancellation request, or
+    configured maximum search depth. Keeps the last
+    fully completed search result.
     """
 
     if board.is_game_over(claim_draw=True):
@@ -470,11 +542,7 @@ def choose_ai_move_time(board, time_limit, stop_event=None):
     if not legal_moves:
         return None
 
-    # Use the neural network to improve initial move ordering.
-    legal_moves = neural_ordered_moves(
-        board,
-        legal_moves
-    )
+    max_depth = normalise_depth(depth)
 
     best_move = legal_moves[0]
 
@@ -483,10 +551,21 @@ def choose_ai_move_time(board, time_limit, stop_event=None):
         + max(0.01, float(time_limit))
     )
 
-    depth = 1
-
     try:
-        while depth <= 64:
+        _check_search_time(deadline, stop_event)
+
+        if use_neural:
+            legal_moves = neural_ordered_moves(
+                board,
+                legal_moves
+            )
+
+        if legal_moves:
+            best_move = legal_moves[0]
+
+        current_depth = 1
+
+        while current_depth <= max_depth:
 
             _check_search_time(deadline, stop_event)
 
@@ -503,11 +582,13 @@ def choose_ai_move_time(board, time_limit, stop_event=None):
                     try:
                         score = _minimax_timed(
                             board,
-                            depth - 1,
+                            current_depth - 1,
                             -float("inf"),
                             float("inf"),
                             deadline,
-                            stop_event
+                            stop_event,
+                            use_neural,
+                            neural_weight
                         )
                     finally:
                         board.pop()
@@ -527,11 +608,13 @@ def choose_ai_move_time(board, time_limit, stop_event=None):
                     try:
                         score = _minimax_timed(
                             board,
-                            depth - 1,
+                            current_depth - 1,
                             -float("inf"),
                             float("inf"),
                             deadline,
-                            stop_event
+                            stop_event,
+                            use_neural,
+                            neural_weight
                         )
                     finally:
                         board.pop()
@@ -543,7 +626,7 @@ def choose_ai_move_time(board, time_limit, stop_event=None):
             if iteration_best_move is not None:
                 best_move = iteration_best_move
 
-            depth += 1
+            current_depth += 1
 
     except SearchTimeout:
         pass
@@ -551,9 +634,9 @@ def choose_ai_move_time(board, time_limit, stop_event=None):
     return best_move
 
 
-# --------------------------------------------------
+# =========================================================
 # BOARD DISPLAY
-# --------------------------------------------------
+# =========================================================
 
 def print_board(board):
     print()
@@ -562,9 +645,9 @@ def print_board(board):
     print("You are White. Project Zero is Black.")
 
 
-# --------------------------------------------------
+# =========================================================
 # SAVE HUMAN GAME
-# --------------------------------------------------
+# =========================================================
 
 def save_game(board, result):
     """Save a Human vs Project Zero game."""
@@ -587,7 +670,6 @@ def save_game(board, result):
         node = node.add_variation(move)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-
     filename = games_folder / f"human_{stamp}.pgn"
 
     with filename.open("w", encoding="utf-8") as file:
@@ -598,9 +680,9 @@ def save_game(board, result):
     return filename
 
 
-# --------------------------------------------------
+# =========================================================
 # SAVE STOCKFISH BATTLE GAME
-# --------------------------------------------------
+# =========================================================
 
 def save_battle_game(
     board,
@@ -640,7 +722,6 @@ def save_battle_game(
         node = node.add_variation(move)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-
     filename = games_folder / f"battle_{stamp}.pgn"
 
     with filename.open("w", encoding="utf-8") as file:
@@ -651,9 +732,9 @@ def save_battle_game(
     return filename
 
 
-# --------------------------------------------------
+# =========================================================
 # TERMINAL GAME
-# --------------------------------------------------
+# =========================================================
 
 def play_game():
 
@@ -664,7 +745,6 @@ def play_game():
     print("Enter moves in UCI format, e.g. e2e4.")
     print("Type 'help' for examples or 'quit' to stop.\n")
 
-    # Try loading the approved model before the game.
     get_neural_engine()
 
     while not board.is_game_over(claim_draw=True):
@@ -735,9 +815,9 @@ def play_game():
     save_game(board, result)
 
 
-# --------------------------------------------------
+# =========================================================
 # START
-# --------------------------------------------------
+# =========================================================
 
 if __name__ == "__main__":
 
