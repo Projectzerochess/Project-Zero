@@ -1,7 +1,7 @@
 
 """
 Project Zero - Configuration Manager
-Version: 0.1
+Version: 0.2
 
 Manages Project Zero application settings.
 
@@ -12,24 +12,16 @@ Features:
 - Provides default settings
 - Validates setting values
 - Supports updating individual settings
+- Supports updating multiple settings
 - Supports resetting settings to defaults
 - Handles missing or damaged configuration files
+- Supports the Version 0.1 configuration format
 - Keeps GitHub credentials out of the configuration file
-
-Configuration file locations:
-
-Windows:
-    %APPDATA%/ProjectZero/config.json
-
-macOS:
-    ~/Library/Application Support/ProjectZero/config.json
-
-Linux / Raspberry Pi OS:
-    ~/.config/project-zero/config.json
 """
 
 import json
 import os
+import platform
 import warnings
 
 from copy import deepcopy
@@ -38,7 +30,7 @@ from pathlib import Path
 
 class ConfigManager:
 
-    VERSION = "0.1"
+    VERSION = "0.2"
 
     DEFAULT_SETTINGS = {
         "general": {
@@ -83,7 +75,6 @@ class ConfigManager:
 
         self.load()
 
-
     # --------------------------------------------------
     # CONFIGURATION FILE LOCATION
     # --------------------------------------------------
@@ -91,18 +82,28 @@ class ConfigManager:
     @staticmethod
     def get_default_config_path():
 
-        if os.name == "nt":
+        system = platform.system()
+
+        if system == "Windows":
 
             base = os.environ.get("APPDATA")
 
             if base:
-                return Path(base) / "ProjectZero" / "config.json"
+                return (
+                    Path(base)
+                    / "ProjectZero"
+                    / "config.json"
+                )
 
-            return Path.home() / "AppData" / "Roaming" / (
-                "ProjectZero"
-            ) / "config.json"
+            return (
+                Path.home()
+                / "AppData"
+                / "Roaming"
+                / "ProjectZero"
+                / "config.json"
+            )
 
-        if os.uname().sysname == "Darwin":
+        if system == "Darwin":
 
             return (
                 Path.home()
@@ -118,7 +119,6 @@ class ConfigManager:
             / "project-zero"
             / "config.json"
         )
-
 
     # --------------------------------------------------
     # SETTINGS VALIDATION
@@ -244,7 +244,6 @@ class ConfigManager:
 
         return value
 
-
     # --------------------------------------------------
     # INTERNAL SETTINGS HELPERS
     # --------------------------------------------------
@@ -255,13 +254,18 @@ class ConfigManager:
         current = self.settings
 
         for part in parts:
-            if not isinstance(current, dict) or part not in current:
-                raise KeyError(f"Unknown setting: {key}")
+
+            if (
+                not isinstance(current, dict)
+                or part not in current
+            ):
+                raise KeyError(
+                    f"Unknown setting: {key}"
+                )
 
             current = current[part]
 
         return current
-
 
     def _set_nested(self, key, value):
 
@@ -270,15 +274,17 @@ class ConfigManager:
 
         for part in parts[:-1]:
 
-            if part not in current or not isinstance(
-                current[part], dict
+            if (
+                part not in current
+                or not isinstance(current[part], dict)
             ):
-                raise KeyError(f"Unknown setting: {key}")
+                raise KeyError(
+                    f"Unknown setting: {key}"
+                )
 
             current = current[part]
 
         current[parts[-1]] = value
-
 
     def _merge_settings(self, loaded, defaults, prefix=""):
 
@@ -287,7 +293,11 @@ class ConfigManager:
 
         for key, default_value in defaults.items():
 
-            full_key = f"{prefix}.{key}" if prefix else key
+            full_key = (
+                f"{prefix}.{key}"
+                if prefix
+                else key
+            )
 
             if key not in loaded:
                 continue
@@ -297,6 +307,7 @@ class ConfigManager:
             if isinstance(default_value, dict):
 
                 if isinstance(loaded_value, dict):
+
                     self._merge_settings(
                         loaded_value,
                         default_value,
@@ -306,19 +317,23 @@ class ConfigManager:
             else:
 
                 try:
+
                     self.validate_setting(
                         full_key,
                         loaded_value
                     )
 
-                    self._set_nested(full_key, loaded_value)
+                    self._set_nested(
+                        full_key,
+                        loaded_value
+                    )
 
                 except (ValueError, KeyError) as error:
 
                     warnings.warn(
-                        f"Ignoring invalid setting '{full_key}': {error}"
+                        f"Ignoring invalid setting "
+                        f"'{full_key}': {error}"
                     )
-
 
     # --------------------------------------------------
     # LOAD SETTINGS
@@ -326,7 +341,10 @@ class ConfigManager:
 
     def load(self):
 
-        self.settings = deepcopy(self.DEFAULT_SETTINGS)
+        self.settings = deepcopy(
+            self.DEFAULT_SETTINGS
+        )
+
         self.last_error = None
 
         if not self.config_path.exists():
@@ -339,29 +357,75 @@ class ConfigManager:
                 encoding="utf-8"
             ) as config_file:
 
-                loaded_settings = json.load(config_file)
+                loaded_data = json.load(config_file)
 
-            if not isinstance(loaded_settings, dict):
+            if not isinstance(loaded_data, dict):
                 raise ValueError(
                     "Configuration file must contain a JSON object."
                 )
+
+            # Version 0.2 stores settings inside "settings".
+            # Version 0.1 may have stored them at the top level.
+
+            if isinstance(loaded_data.get("settings"), dict):
+
+                loaded_settings = loaded_data["settings"]
+
+            else:
+
+                loaded_settings = loaded_data
 
             self._merge_settings(
                 loaded_settings,
                 self.DEFAULT_SETTINGS
             )
 
-        except (OSError, json.JSONDecodeError, ValueError) as error:
+        except (
+            OSError,
+            json.JSONDecodeError,
+            ValueError
+        ) as error:
 
             self.last_error = str(error)
 
             warnings.warn(
                 "Could not load Project Zero settings. "
-                f"Default settings will be used. Details: {error}"
+                "Default settings will be used. "
+                f"Details: {error}"
             )
 
         return self.settings
 
+    # --------------------------------------------------
+    # VALIDATE ALL SETTINGS
+    # --------------------------------------------------
+
+    def validate_all(self):
+
+        def check(data, prefix=""):
+
+            for key, value in data.items():
+
+                full_key = (
+                    f"{prefix}.{key}"
+                    if prefix
+                    else key
+                )
+
+                if isinstance(value, dict):
+
+                    check(value, full_key)
+
+                else:
+
+                    self.validate_setting(
+                        full_key,
+                        value
+                    )
+
+        check(self.settings)
+
+        return True
 
     # --------------------------------------------------
     # SAVE SETTINGS
@@ -369,16 +433,23 @@ class ConfigManager:
 
     def save(self):
 
+        temporary_path = self.config_path.with_suffix(
+            ".tmp"
+        )
+
         try:
+
+            self.validate_all()
 
             self.config_path.parent.mkdir(
                 parents=True,
                 exist_ok=True
             )
 
-            temporary_path = self.config_path.with_suffix(
-                ".tmp"
-            )
+            save_data = {
+                "version": self.VERSION,
+                "settings": self.settings
+            }
 
             with temporary_path.open(
                 "w",
@@ -386,30 +457,44 @@ class ConfigManager:
             ) as config_file:
 
                 json.dump(
-                    {
-                        "version": self.VERSION,
-                        "settings": self.settings
-                    },
+                    save_data,
                     config_file,
                     indent=4
                 )
 
-            temporary_path.replace(self.config_path)
+            # Replace the old file only after the new
+            # configuration has been written successfully.
+
+            temporary_path.replace(
+                self.config_path
+            )
 
             self.last_error = None
 
             return True
 
-        except (OSError, TypeError, ValueError) as error:
+        except (
+            OSError,
+            TypeError,
+            ValueError
+        ) as error:
 
             self.last_error = str(error)
 
             warnings.warn(
-                f"Could not save Project Zero settings: {error}"
+                "Could not save Project Zero settings: "
+                f"{error}"
             )
 
-            return False
+            try:
 
+                if temporary_path.exists():
+                    temporary_path.unlink()
+
+            except OSError:
+                pass
+
+            return False
 
     # --------------------------------------------------
     # GET A SETTING
@@ -418,11 +503,14 @@ class ConfigManager:
     def get(self, key, default=None):
 
         try:
-            return deepcopy(self._get_nested(key))
+
+            return deepcopy(
+                self._get_nested(key)
+            )
 
         except KeyError:
-            return default
 
+            return default
 
     # --------------------------------------------------
     # UPDATE A SETTING
@@ -441,7 +529,6 @@ class ConfigManager:
 
         return True
 
-
     # --------------------------------------------------
     # UPDATE MULTIPLE SETTINGS
     # --------------------------------------------------
@@ -449,7 +536,9 @@ class ConfigManager:
     def update(self, settings, save=True):
 
         if not isinstance(settings, dict):
-            raise TypeError("Settings must be supplied as a dictionary.")
+            raise TypeError(
+                "Settings must be supplied as a dictionary."
+            )
 
         updates = []
 
@@ -457,25 +546,44 @@ class ConfigManager:
 
             for key, value in data.items():
 
-                full_key = f"{prefix}.{key}" if prefix else key
+                full_key = (
+                    f"{prefix}.{key}"
+                    if prefix
+                    else key
+                )
 
                 if isinstance(value, dict):
+
                     collect(value, full_key)
+
                 else:
-                    self.validate_setting(full_key, value)
+
+                    self.validate_setting(
+                        full_key,
+                        value
+                    )
+
                     self._get_nested(full_key)
-                    updates.append((full_key, value))
+
+                    updates.append(
+                        (full_key, value)
+                    )
+
+        # Validate everything before changing anything.
 
         collect(settings)
 
         for key, value in updates:
-            self._set_nested(key, value)
+
+            self._set_nested(
+                key,
+                value
+            )
 
         if save:
             return self.save()
 
         return True
-
 
     # --------------------------------------------------
     # GET ALL SETTINGS
@@ -483,8 +591,9 @@ class ConfigManager:
 
     def get_all(self):
 
-        return deepcopy(self.settings)
-
+        return deepcopy(
+            self.settings
+        )
 
     # --------------------------------------------------
     # RESET SETTINGS
@@ -492,13 +601,14 @@ class ConfigManager:
 
     def reset(self, save=True):
 
-        self.settings = deepcopy(self.DEFAULT_SETTINGS)
+        self.settings = deepcopy(
+            self.DEFAULT_SETTINGS
+        )
 
         if save:
             return self.save()
 
         return True
-
 
     # --------------------------------------------------
     # CONFIGURATION INFORMATION
@@ -514,9 +624,9 @@ class ConfigManager:
         }
 
 
-# --------------------------------------------------
+# =====================================================
 # SHARED CONFIGURATION MANAGER
-# --------------------------------------------------
+# =====================================================
 
 _config_manager = None
 
@@ -526,14 +636,15 @@ def get_config_manager():
     global _config_manager
 
     if _config_manager is None:
+
         _config_manager = ConfigManager()
 
     return _config_manager
 
 
-# --------------------------------------------------
+# =====================================================
 # COMMAND LINE INFORMATION
-# --------------------------------------------------
+# =====================================================
 
 if __name__ == "__main__":
 
@@ -544,9 +655,20 @@ if __name__ == "__main__":
     print("\nProject Zero Configuration Manager")
     print("----------------------------------")
 
-    print("Version:", information["version"])
-    print("Configuration file:", information["config_path"])
-    print("File exists:", information["file_exists"])
+    print(
+        "Version:",
+        information["version"]
+    )
+
+    print(
+        "Configuration file:",
+        information["config_path"]
+    )
+
+    print(
+        "File exists:",
+        information["file_exists"]
+    )
 
     print("\nCurrent settings:")
 
@@ -558,5 +680,9 @@ if __name__ == "__main__":
     )
 
     if information["last_error"]:
+
         print("\nConfiguration warning:")
-        print(information["last_error"])
+
+        print(
+            information["last_error"]
+        )
