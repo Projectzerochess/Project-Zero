@@ -1,7 +1,7 @@
 
 """
 Project Zero - Neural Network Training
-Version: 0.2
+Version: 0.3
 
 Trains Project Zero using its prepared chess dataset.
 
@@ -14,12 +14,13 @@ Outputs:
     training/checkpoints/training_history.json
 
 Features:
+- Automatic dataset validation before training
+- Stops training if dataset validation fails
 - Training and validation
 - Resume interrupted training
 - Automatic best-candidate saving
 - Gradient clipping
 - Training history tracking
-- Dataset validation
 - CPU and CUDA support
 - Candidate model metadata
 """
@@ -36,7 +37,12 @@ from pathlib import Path
 from torch.utils.data import TensorDataset, DataLoader, random_split
 
 from model import create_model
+from validate_dataset import DatasetValidator
 
+
+# ---------------------------------------------------------
+# PATHS AND SETTINGS
+# ---------------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -63,16 +69,61 @@ HISTORY_FILE = (
 POLICY_SIZE = 64 * 64 * 5
 
 
+# ---------------------------------------------------------
+# DATASET VALIDATION
+# ---------------------------------------------------------
+
+def validate_dataset_before_training():
+    """
+    Run the dedicated dataset validator.
+
+    Training is stopped if any validation errors are found.
+    """
+
+    print("\nRunning dataset validation...")
+
+    validator = DatasetValidator(
+        dataset_path=DATASET_FILE
+    )
+
+    report = validator.validate()
+
+    validator.display_report()
+
+    if not report["valid"]:
+
+        raise ValueError(
+            "\nDataset validation failed. "
+            "Training has been cancelled.\n"
+            "Review training/dataset_validation_report.json "
+            "and correct the reported problems."
+        )
+
+    print("\nDataset validation successful.")
+    print("Training is allowed to continue.")
+
+    return report
+
+
+# ---------------------------------------------------------
+# LOAD DATASET
+# ---------------------------------------------------------
+
 def load_dataset():
-    """Load and validate the prepared chess dataset."""
+    """Load the prepared chess dataset."""
 
     if not DATASET_FILE.exists():
+
         raise FileNotFoundError(
             f"Dataset not found: {DATASET_FILE}\n"
             "Run prepare_dataset.py first."
         )
 
-    with np.load(DATASET_FILE, allow_pickle=False) as data:
+    with np.load(
+        DATASET_FILE,
+        allow_pickle=False
+    ) as data:
+
         required = (
             "boards",
             "policy_targets",
@@ -80,7 +131,9 @@ def load_dataset():
         )
 
         for key in required:
+
             if key not in data:
+
                 raise ValueError(
                     f"Dataset is missing required array: {key}"
                 )
@@ -90,26 +143,31 @@ def load_dataset():
         values = data["value_targets"]
 
     if len(boards) < 2:
+
         raise ValueError(
             "At least two training positions are required."
         )
 
     if boards.ndim != 4 or boards.shape[1:] != (18, 8, 8):
+
         raise ValueError(
             "Unexpected board encoding shape."
         )
 
     if policies.ndim != 1:
+
         raise ValueError(
             "Policy targets must be a one-dimensional array."
         )
 
     if values.ndim not in (1, 2):
+
         raise ValueError(
             "Value targets must be a one-dimensional or column array."
         )
 
     if values.ndim == 2 and values.shape[1] != 1:
+
         raise ValueError(
             "Value targets must have one value per position."
         )
@@ -117,6 +175,7 @@ def load_dataset():
     if not (
         len(boards) == len(policies) == len(values)
     ):
+
         raise ValueError(
             "Dataset arrays have different lengths."
         )
@@ -125,21 +184,25 @@ def load_dataset():
         np.isfinite(boards).all()
         and np.isfinite(values).all()
     ):
+
         raise ValueError(
             "Dataset contains invalid numerical values."
         )
 
     if not np.issubdtype(policies.dtype, np.integer):
+
         raise ValueError(
             "Policy targets must contain integer values."
         )
 
     if np.any(policies < 0) or np.any(policies >= POLICY_SIZE):
+
         raise ValueError(
             "Dataset contains invalid policy targets."
         )
 
     if np.any(values < -1.0) or np.any(values > 1.0):
+
         raise ValueError(
             "Value targets must be between -1 and +1."
         )
@@ -165,6 +228,10 @@ def load_dataset():
         values_tensor
     )
 
+
+# ---------------------------------------------------------
+# VALIDATION LOSS
+# ---------------------------------------------------------
 
 def calculate_validation_loss(
     model,
@@ -208,6 +275,7 @@ def calculate_validation_loss(
             total_positions += batch_count
 
     if total_positions == 0:
+
         raise ValueError(
             "Validation dataset is empty."
         )
@@ -215,12 +283,28 @@ def calculate_validation_loss(
     return total_loss / total_positions
 
 
+# ---------------------------------------------------------
+# SAVE TRAINING HISTORY
+# ---------------------------------------------------------
+
 def save_history(history):
     """Save training history as a readable JSON file."""
 
-    with HISTORY_FILE.open("w", encoding="utf-8") as file:
-        json.dump(history, file, indent=4)
+    with HISTORY_FILE.open(
+        "w",
+        encoding="utf-8"
+    ) as file:
 
+        json.dump(
+            history,
+            file,
+            indent=4
+        )
+
+
+# ---------------------------------------------------------
+# SAVE CHECKPOINT
+# ---------------------------------------------------------
 
 def save_checkpoint(
     model,
@@ -240,10 +324,15 @@ def save_checkpoint(
             "best_validation_loss": best_loss,
             "history": history,
             "dataset_size": dataset_size,
+            "training_script_version": "0.3",
         },
         CHECKPOINT_FILE
     )
 
+
+# ---------------------------------------------------------
+# SAVE CANDIDATE MODEL
+# ---------------------------------------------------------
 
 def save_candidate(
     model,
@@ -265,10 +354,15 @@ def save_candidate(
             "training_settings": training_settings,
             "training_source": "Project Zero analysis dataset",
             "model_version": "0.2",
+            "training_script_version": "0.3",
         },
         CANDIDATE_FILE
     )
 
+
+# ---------------------------------------------------------
+# TRAIN MODEL
+# ---------------------------------------------------------
 
 def train_model(
     epochs=10,
@@ -279,10 +373,18 @@ def train_model(
     """
     Train Project Zero's neural network.
 
+    Dataset validation always runs before training.
+
     When resuming, epochs means the desired final epoch number.
     For example, resuming at epoch 5 with --epochs 10
     trains epochs 6 through 10.
     """
+
+    # Validate the dataset before starting training.
+
+    validate_dataset_before_training()
+
+    # Create output folders only after validation succeeds.
 
     CANDIDATE_FOLDER.mkdir(
         parents=True,
@@ -294,12 +396,16 @@ def train_model(
         exist_ok=True
     )
 
+    # Set reproducible random seeds.
+
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
 
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(42)
+
+    # Select training device.
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -308,9 +414,13 @@ def train_model(
     print("\nProject Zero training started.")
     print("Training device:", device)
 
+    # Load the validated dataset.
+
     dataset = load_dataset()
 
     total_positions = len(dataset)
+
+    # Split into training and validation data.
 
     validation_count = max(
         1,
@@ -322,6 +432,7 @@ def train_model(
     )
 
     if training_count < 1:
+
         raise ValueError(
             "Not enough positions for training and validation."
         )
@@ -346,6 +457,8 @@ def train_model(
         num_workers=0
     )
 
+    # Create neural network.
+
     model = create_model().to(device)
 
     optimizer = torch.optim.AdamW(
@@ -360,9 +473,14 @@ def train_model(
     best_validation_loss = float("inf")
     history = []
 
+    # -----------------------------------------------------
+    # RESUME TRAINING
+    # -----------------------------------------------------
+
     if resume:
 
         if not CHECKPOINT_FILE.exists():
+
             raise FileNotFoundError(
                 "No training checkpoint exists to resume."
             )
@@ -400,6 +518,7 @@ def train_model(
             previous_dataset_size is not None
             and previous_dataset_size != total_positions
         ):
+
             print(
                 "\nWARNING: The dataset size has changed "
                 "since the checkpoint was created."
@@ -411,6 +530,10 @@ def train_model(
             )
 
         print("Resuming from epoch:", start_epoch)
+
+    # -----------------------------------------------------
+    # TRAINING INFORMATION
+    # -----------------------------------------------------
 
     print("\nTraining positions:", training_count)
     print("Validation positions:", validation_count)
@@ -424,11 +547,17 @@ def train_model(
     }
 
     if start_epoch > epochs:
+
         print(
             "\nThe checkpoint has already reached "
             "the requested final epoch."
         )
+
         return
+
+    # -----------------------------------------------------
+    # TRAINING LOOP
+    # -----------------------------------------------------
 
     for epoch in range(start_epoch, epochs + 1):
 
@@ -505,6 +634,8 @@ def train_model(
 
         history.append(epoch_record)
 
+        # Save candidate when validation improves.
+
         if validation_loss < best_validation_loss:
 
             best_validation_loss = validation_loss
@@ -519,6 +650,8 @@ def train_model(
 
             print("New best candidate model saved!")
 
+        # Save progress after every epoch.
+
         save_checkpoint(
             model,
             optimizer,
@@ -529,6 +662,10 @@ def train_model(
         )
 
         save_history(history)
+
+    # -----------------------------------------------------
+    # TRAINING COMPLETE
+    # -----------------------------------------------------
 
     print("\nTraining finished!")
 
@@ -541,6 +678,10 @@ def train_model(
     print("Checkpoint:", CHECKPOINT_FILE)
     print("Training history:", HISTORY_FILE)
 
+
+# ---------------------------------------------------------
+# COMMAND LINE
+# ---------------------------------------------------------
 
 def main():
 
