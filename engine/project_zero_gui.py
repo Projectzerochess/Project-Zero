@@ -1,7 +1,7 @@
 
 """
 Project Zero - Chess GUI
-Version: 1.0
+Version: 1.1
 
 Features:
 - Responsive 2D chessboard
@@ -12,6 +12,7 @@ Features:
 - Configurable neural network evaluation
 - Pawn promotion choices
 - Undo and Game History
+- Import and manage PGN games
 - Game replay
 - Background Engine Battle against Stockfish
 - Configurable battle limits and thinking time
@@ -60,6 +61,7 @@ from project_zero import (
 from sync_service import SyncService
 from stockfish_config import get_stockfish_path
 from config_manager import get_config_manager
+from game_manager import GameManager
 
 
 # =========================================================
@@ -1110,9 +1112,9 @@ class GameHistoryDialog(QDialog):
         super().__init__(parent)
 
         self.setWindowTitle("Project Zero - Game History")
-        self.resize(700, 500)
+        self.resize(760, 540)
 
-        self.games_folder = Path("games")
+        self.game_manager = GameManager()
         self.games = []
 
         self.create_interface()
@@ -1142,6 +1144,12 @@ class GameHistoryDialog(QDialog):
 
         self.moves = QListWidget()
 
+        import_button = QPushButton("Import PGN")
+        import_button.clicked.connect(self.import_pgn)
+
+        refresh_button = QPushButton("Refresh")
+        refresh_button.clicked.connect(self.load_games)
+
         replay = QPushButton("Replay Selected Game")
         replay.clicked.connect(self.replay_game)
 
@@ -1150,6 +1158,8 @@ class GameHistoryDialog(QDialog):
 
         left.addWidget(title)
         left.addWidget(self.game_list)
+        left.addWidget(import_button)
+        left.addWidget(refresh_button)
 
         right.addWidget(self.details)
         right.addWidget(self.moves)
@@ -1173,57 +1183,106 @@ class GameHistoryDialog(QDialog):
             QLabel {
                 color: white;
             }
+            QPushButton {
+                background-color: #779556;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                padding: 7px;
+            }
+            QPushButton:hover {
+                background-color: #8eaa6c;
+            }
         """)
 
     def load_games(self):
 
+        previous_row = self.game_list.currentRow()
+
         self.games = []
         self.game_list.clear()
+        self.moves.clear()
+        self.details.setText("Select a game to see its details.")
 
-        if not self.games_folder.exists():
-            self.game_list.addItem("No saved games yet.")
+        try:
+            game_information = self.game_manager.list_games()
+        except Exception as error:
+            self.game_list.addItem("Could not load saved games.")
+            self.details.setText(f"Game history error: {error}")
             return
 
-        files = list(self.games_folder.rglob("*.pgn"))
-
-        files.sort(
-            key=lambda path: (
-                path.stat().st_mtime
-                if path.exists()
-                else 0
-            ),
-            reverse=True
-        )
-
-        for path in files:
+        for information in game_information:
 
             try:
-                with path.open("r", encoding="utf-8") as file:
-                    game = chess.pgn.read_game(file)
+                game_path = Path(information["path"])
+                game = self.game_manager.load_game(
+                    game_path,
+                    game_index=information.get("game_index", 0)
+                )
 
                 if game is None:
                     continue
 
-                self.games.append((path, game))
+                self.games.append({
+                    "information": information,
+                    "path": game_path,
+                    "game": game
+                })
 
-                result = game.headers.get("Result", "*")
-
-                date = __import__(
-                    "datetime"
-                ).datetime.fromtimestamp(
-                    path.stat().st_mtime
-                ).strftime("%Y-%m-%d")
+                category = information.get(
+                    "category",
+                    game_path.parent.name
+                )
+                result = information.get(
+                    "result",
+                    game.headers.get("Result", "*")
+                )
+                date = information.get("date", "Unknown date")
 
                 self.game_list.addItem(
-                    f"{path.parent.name} | {path.stem} | "
-                    f"{result} | {date}"
+                    f"{category} | {game_path.stem} | {result} | {date}"
                 )
 
-            except (OSError, ValueError):
+            except (OSError, ValueError, KeyError, TypeError):
                 continue
 
         if not self.games:
             self.game_list.addItem("No saved games yet.")
+        else:
+            self.game_list.setCurrentRow(
+                min(max(previous_row, 0), len(self.games) - 1)
+            )
+
+    def import_pgn(self):
+
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import PGN File",
+            "",
+            "PGN files (*.pgn);;All files (*)"
+        )
+
+        if not filename:
+            return
+
+        try:
+            imported_paths = self.game_manager.import_pgn(filename)
+
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "PGN Import Failed",
+                f"Project Zero could not import this PGN file:\n\n{error}"
+            )
+            return
+
+        self.load_games()
+
+        QMessageBox.information(
+            self,
+            "PGN Import Complete",
+            f"Successfully imported {len(imported_paths)} game(s)."
+        )
 
     def show_game_details(self, row):
 
@@ -1233,15 +1292,19 @@ class GameHistoryDialog(QDialog):
             self.details.setText("Select a saved game.")
             return
 
-        path, game = self.games[row]
+        record = self.games[row]
+        path = record["path"]
+        game = record["game"]
+        information = record["information"]
 
         self.details.setText(
             f"File: {path.name}\n"
-            f"Folder: {path.parent.name}\n"
+            f"Category: {information.get('category', path.parent.name)}\n"
             f"Event: {game.headers.get('Event', 'Unknown')}\n"
             f"White: {game.headers.get('White', 'Unknown')}\n"
             f"Black: {game.headers.get('Black', 'Unknown')}\n"
-            f"Result: {game.headers.get('Result', '*')}"
+            f"Result: {game.headers.get('Result', '*')}\n"
+            f"Moves: {information.get('move_count', 0)}"
         )
 
         board = game.board()
@@ -1267,7 +1330,7 @@ class GameHistoryDialog(QDialog):
         if row < 0 or row >= len(self.games):
             return
 
-        path, game = self.games[row]
+        game = self.games[row]["game"]
 
         window = ReplayWindow(game, self)
         window.exec()
