@@ -1,32 +1,24 @@
 
 """
 Project Zero - Learning Data Manager
-Version: 0.1
-
-Manages and validates chess data used for neural-network learning.
+Version: 0.2
 
 Features:
-- Finds human, Stockfish and imported games.
-- Finds corresponding Stockfish analysis files.
-- Validates analysis JSON and training positions.
-- Checks FEN positions and legal recommended moves.
-- Checks evaluation values and game results.
-- Identifies games that need analysis.
-- Identifies incomplete or invalid analysis.
-- Generates a learning data status report.
-- Does not modify original games, analysis files or datasets.
-
-Run from the project folder:
-
-    python training/data_manager.py
-    python training/data_manager.py scan
-    python training/data_manager.py status
+- Scans original games from all game categories
+- Matches analysis files to original PGN games
+- Validates original PGN games
+- Validates analysis positions
+- Verifies FEN against the original game
+- Verifies played moves against the original game
+- Verifies recorded game results
+- Verifies analysis position order
+- Checks recommended moves are legal
+- Identifies ready, incomplete and invalid games
+- Saves a learning data report
 """
 
-import argparse
 import json
 import math
-
 from pathlib import Path
 
 import chess
@@ -37,181 +29,18 @@ import chess.pgn
 # PATHS
 # ---------------------------------------------------------
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_FOLDER = Path(__file__).resolve().parent.parent
 
-GAME_FOLDERS = {
-    "human": PROJECT_ROOT / "games" / "human",
-    "stockfish": PROJECT_ROOT / "games" / "stockfish",
-    "imported": PROJECT_ROOT / "games" / "imported"
-}
+GAMES_FOLDER = PROJECT_FOLDER / "games"
+ANALYSIS_FOLDER = PROJECT_FOLDER / "training" / "analysis"
 
-ANALYSIS_FOLDER = PROJECT_ROOT / "training" / "analysis"
+REPORT_FILE = PROJECT_FOLDER / "training" / "learning_data_report.json"
 
-REPORT_FILE = PROJECT_ROOT / "training" / "learning_data_report.json"
-
-
-# ---------------------------------------------------------
-# GAME VALIDATION
-# ---------------------------------------------------------
-
-VALID_RESULTS = {"1-0", "0-1", "1/2-1/2"}
-
-
-def read_pgn_games(path):
-    """Read all games from a PGN file."""
-
-    games = []
-
-    try:
-        with path.open(
-            "r",
-            encoding="utf-8",
-            errors="replace"
-        ) as pgn_file:
-
-            while True:
-                game = chess.pgn.read_game(pgn_file)
-
-                if game is None:
-                    break
-
-                games.append(game)
-
-    except OSError as error:
-        return None, str(error)
-
-    return games, None
-
-
-def validate_original_game(game):
-    """Check whether an original game is suitable for analysis."""
-
-    if game.errors:
-        return False, "PGN contains parsing errors"
-
-    if game.end().ply() == 0:
-        return False, "Game contains no moves"
-
-    result = game.headers.get("Result", "*")
-
-    if result not in VALID_RESULTS:
-        return False, "Game has no completed result"
-
-    board = game.board()
-
-    for move in game.mainline_moves():
-
-        if move not in board.legal_moves:
-            return False, "Game contains an illegal move"
-
-        board.push(move)
-
-    return True, "Valid"
-
-
-# ---------------------------------------------------------
-# ANALYSIS VALIDATION
-# ---------------------------------------------------------
-
-def validate_position(position):
-    """Validate one analysed training position."""
-
-    if not isinstance(position, dict):
-        return False, "Position is not a JSON object"
-
-    try:
-        fen = position["fen"]
-        best_move = position["best_move"]
-        evaluation = position["evaluation_white"]
-
-        if not isinstance(fen, str):
-            return False, "Invalid FEN value"
-
-        if not isinstance(best_move, str):
-            return False, "Missing best move"
-
-        if not isinstance(evaluation, (int, float)):
-            return False, "Invalid evaluation value"
-
-        if not math.isfinite(float(evaluation)):
-            return False, "Evaluation is not finite"
-
-        board = chess.Board(fen)
-
-        if not board.is_valid():
-            return False, "Invalid chess position"
-
-        move = chess.Move.from_uci(best_move)
-
-        if move not in board.legal_moves:
-            return False, "Recommended move is illegal"
-
-        return True, "Valid"
-
-    except (KeyError, ValueError, TypeError):
-        return False, "Position data is incomplete or invalid"
-
-
-def validate_analysis_game(analysis_game, original_game):
-    """Validate an analysed game against its original PGN game."""
-
-    if not isinstance(analysis_game, dict):
-        return False, 0, "Analysis game is invalid"
-
-    positions = analysis_game.get("positions")
-
-    if not isinstance(positions, list):
-        return False, 0, "Missing positions list"
-
-    if not positions:
-        return False, 0, "No analysed positions"
-
-    original_moves = list(original_game.mainline_moves())
-
-    if len(positions) != len(original_moves):
-        return (
-            False,
-            len(positions),
-            "Analysis is incomplete"
-        )
-
-    for position in positions:
-
-        valid, reason = validate_position(position)
-
-        if not valid:
-            return False, len(positions), reason
-
-    return True, len(positions), "Ready"
-
-
-# ---------------------------------------------------------
-# ANALYSIS FILE LOADING
-# ---------------------------------------------------------
-
-def load_analysis_file(path):
-    """Load and validate the structure of an analysis file."""
-
-    try:
-        with path.open(
-            "r",
-            encoding="utf-8"
-        ) as file:
-
-            data = json.load(file)
-
-    except (OSError, json.JSONDecodeError) as error:
-        return None, str(error)
-
-    if not isinstance(data, dict):
-        return None, "Analysis file must contain a JSON object"
-
-    games = data.get("games")
-
-    if not isinstance(games, list):
-        return None, "Analysis file has no valid games list"
-
-    return data, None
+GAME_SOURCES = (
+    "human",
+    "stockfish",
+    "imported",
+)
 
 
 # ---------------------------------------------------------
@@ -222,172 +51,374 @@ class LearningDataManager:
 
     def __init__(self):
 
-        self.report = {
-            "project": "Project Zero",
-            "manager_version": "0.1",
-            "summary": {
-                "total_games": 0,
-                "ready_games": 0,
-                "waiting_for_analysis": 0,
-                "incomplete_games": 0,
-                "invalid_games": 0,
-                "ready_positions": 0
-            },
-            "sources": {},
-            "games": []
-        }
+        self.project_folder = PROJECT_FOLDER
+        self.games_folder = GAMES_FOLDER
+        self.analysis_folder = ANALYSIS_FOLDER
+        self.report_file = REPORT_FILE
+
+        self.games_folder.mkdir(parents=True, exist_ok=True)
+        self.analysis_folder.mkdir(parents=True, exist_ok=True)
+
+        for source in GAME_SOURCES:
+            (self.games_folder / source).mkdir(
+                parents=True,
+                exist_ok=True
+            )
+
+        self.report = None
 
     # -----------------------------------------------------
-    # FIND ANALYSIS FILE
+    # READ ORIGINAL PGN GAMES
     # -----------------------------------------------------
 
-    def find_analysis_file(self, source, filename):
+    def read_pgn_games(self, path):
 
-        analysis_name = (
-            f"{source}_{Path(filename).stem}_analysis.json"
+        games = []
+
+        try:
+            with path.open(
+                "r",
+                encoding="utf-8",
+                errors="replace"
+            ) as file:
+
+                while True:
+
+                    game = chess.pgn.read_game(file)
+
+                    if game is None:
+                        break
+
+                    games.append(game)
+
+        except OSError as error:
+            return [], str(error)
+
+        return games, None
+
+    # -----------------------------------------------------
+    # VALIDATE ORIGINAL GAME
+    # -----------------------------------------------------
+
+    def validate_original_game(self, game):
+
+        if game is None:
+            return False, "Game could not be read"
+
+        if game.errors:
+            return False, "Original PGN contains parsing errors"
+
+        moves = list(game.mainline_moves())
+
+        if not moves:
+            return False, "Game contains no moves"
+
+        result = game.headers.get("Result", "*")
+
+        if result not in ("1-0", "0-1", "1/2-1/2"):
+            return False, "Game is unfinished or has an unknown result"
+
+        board = game.board()
+
+        for move in moves:
+
+            if move not in board.legal_moves:
+                return False, "Original game contains an illegal move"
+
+            board.push(move)
+
+        return True, None
+
+    # -----------------------------------------------------
+    # ANALYSIS FILE PATH
+    # -----------------------------------------------------
+
+    def get_analysis_path(self, source, filename):
+
+        stem = Path(filename).stem
+
+        return self.analysis_folder / (
+            f"{source}_{stem}_analysis.json"
         )
 
-        return ANALYSIS_FOLDER / analysis_name
+    # -----------------------------------------------------
+    # LOAD ANALYSIS FILE
+    # -----------------------------------------------------
+
+    def load_analysis_file(self, path):
+
+        if not path.exists():
+            return None, "Analysis file does not exist"
+
+        try:
+            with path.open(
+                "r",
+                encoding="utf-8"
+            ) as file:
+
+                data = json.load(file)
+
+        except (OSError, json.JSONDecodeError) as error:
+            return None, f"Could not read analysis file: {error}"
+
+        if not isinstance(data, dict):
+            return None, "Analysis file has an invalid format"
+
+        if not isinstance(data.get("games"), list):
+            return None, "Analysis file has no valid games list"
+
+        return data, None
 
     # -----------------------------------------------------
-    # SCAN ONE GAME FILE
+    # VALIDATE INDIVIDUAL POSITION
+    # -----------------------------------------------------
+
+    def validate_position(self, position):
+
+        if not isinstance(position, dict):
+            return False, "Position is not a valid object"
+
+        fen = position.get("fen")
+
+        if not isinstance(fen, str) or not fen.strip():
+            return False, "Position has no valid FEN"
+
+        try:
+            board = chess.Board(fen)
+
+        except (ValueError, TypeError):
+            return False, "Position contains an invalid FEN"
+
+        if not board.is_valid():
+            return False, "Position contains an invalid board"
+
+        best_move_uci = position.get("best_move")
+
+        if not isinstance(best_move_uci, str):
+            return False, "Position has no recommended move"
+
+        try:
+            best_move = chess.Move.from_uci(best_move_uci)
+
+        except (ValueError, TypeError):
+            return False, "Recommended move has invalid UCI notation"
+
+        if best_move not in board.legal_moves:
+            return False, "Recommended move is illegal"
+
+        played_move_uci = position.get("played_move")
+
+        if not isinstance(played_move_uci, str):
+            return False, "Position has no recorded played move"
+
+        try:
+            played_move = chess.Move.from_uci(played_move_uci)
+
+        except (ValueError, TypeError):
+            return False, "Played move has invalid UCI notation"
+
+        if played_move not in board.legal_moves:
+            return False, "Played move is illegal in the recorded position"
+
+        evaluation = position.get("evaluation_white")
+
+        if (
+            isinstance(evaluation, bool)
+            or not isinstance(evaluation, (int, float))
+            or not math.isfinite(evaluation)
+        ):
+            return False, "Position has an invalid evaluation"
+
+        return True, None
+
+    # -----------------------------------------------------
+    # VALIDATE ANALYSIS AGAINST ORIGINAL GAME
+    # -----------------------------------------------------
+
+    def validate_analysis_game(
+        self,
+        analysis_game,
+        original_game
+    ):
+
+        if not isinstance(analysis_game, dict):
+            return False, [], "Analysis game has an invalid format"
+
+        positions = analysis_game.get("positions")
+
+        if not isinstance(positions, list):
+            return False, [], "Analysis game has no positions list"
+
+        original_moves = list(
+            original_game.mainline_moves()
+        )
+
+        if len(positions) != len(original_moves):
+            return (
+                False,
+                [],
+                "Analysis position count does not match original game"
+            )
+
+        expected_result = original_game.headers.get("Result", "*")
+
+        board = original_game.board()
+
+        for index, original_move in enumerate(original_moves):
+
+            position = positions[index]
+
+            # Validate the position itself.
+
+            valid, reason = self.validate_position(position)
+
+            if not valid:
+                return (
+                    False,
+                    [],
+                    f"Position {index + 1}: {reason}"
+                )
+
+            # Verify the FEN matches the original game.
+
+            expected_fen = board.fen()
+            recorded_fen = position.get("fen")
+
+            if recorded_fen != expected_fen:
+                return (
+                    False,
+                    [],
+                    f"Position {index + 1} has a mismatched FEN"
+                )
+
+            # Verify the played move.
+
+            expected_move = original_move.uci()
+            recorded_move = position.get("played_move")
+
+            if recorded_move != expected_move:
+                return (
+                    False,
+                    [],
+                    f"Position {index + 1} has a played move mismatch"
+                )
+
+            # Verify the recorded result.
+
+            recorded_result = position.get("game_result")
+
+            if recorded_result != expected_result:
+                return (
+                    False,
+                    [],
+                    f"Position {index + 1} has a game result mismatch"
+                )
+
+            # Advance to the next original position.
+
+            board.push(original_move)
+
+        return True, positions, None
+
+    # -----------------------------------------------------
+    # SCAN ONE ORIGINAL PGN FILE
     # -----------------------------------------------------
 
     def scan_game_file(self, source, path):
 
-        original_games, error = read_pgn_games(path)
-
-        if error:
-            return [{
-                "source": source,
-                "source_file": path.name,
-                "game_number": None,
-                "status": "invalid",
-                "reason": error,
-                "positions": 0
-            }]
-
-        if not original_games:
-            return [{
-                "source": source,
-                "source_file": path.name,
-                "game_number": None,
-                "status": "invalid",
-                "reason": "No PGN games found",
-                "positions": 0
-            }]
-
-        analysis_path = self.find_analysis_file(
+        analysis_path = self.get_analysis_path(
             source,
             path.name
         )
 
-        analysis_data = None
+        original_games, read_error = self.read_pgn_games(path)
 
-        if analysis_path.exists():
+        if read_error:
+            return [{
+                "source": source,
+                "source_file": path.name,
+                "game_number": 1,
+                "status": "invalid",
+                "reason": read_error,
+                "positions": 0
+            }]
 
-            analysis_data, error = load_analysis_file(
-                analysis_path
-            )
-
-        else:
-            error = "Analysis file not found"
-
-        if analysis_data is None:
-
-            status = (
-                "waiting_for_analysis"
-                if error == "Analysis file not found"
-                else "invalid"
-            )
-
-            return [
-                {
-                    "source": source,
-                    "source_file": path.name,
-                    "game_number": number,
-                    "status": status,
-                    "reason": error,
-                    "positions": 0
-                }
-                for number in range(1, len(original_games) + 1)
-            ]
-
-        analysis_games = analysis_data.get("games", [])
+        analysis_data, analysis_error = self.load_analysis_file(
+            analysis_path
+        )
 
         results = []
 
-        for index, original_game in enumerate(
-            original_games
+        for game_number, original_game in enumerate(
+            original_games,
+            start=1
         ):
 
-            game_number = index + 1
+            entry = {
+                "source": source,
+                "source_file": path.name,
+                "game_number": game_number,
+                "status": None,
+                "reason": None,
+                "positions": 0
+            }
 
-            original_valid, original_reason = (
-                validate_original_game(original_game)
+            valid_original, original_reason = (
+                self.validate_original_game(original_game)
             )
 
-            if not original_valid:
+            if not valid_original:
 
-                results.append({
-                    "source": source,
-                    "source_file": path.name,
-                    "game_number": game_number,
-                    "status": "invalid",
-                    "reason": original_reason,
-                    "positions": 0
-                })
+                entry["status"] = "invalid"
+                entry["reason"] = original_reason
 
+                results.append(entry)
+                continue
+
+            if analysis_error:
+
+                entry["status"] = "waiting_for_analysis"
+                entry["reason"] = analysis_error
+
+                results.append(entry)
                 continue
 
             matching_analysis = None
 
-            for analysis_game in analysis_games:
+            for candidate in analysis_data["games"]:
 
-                if not isinstance(analysis_game, dict):
-                    continue
-
-                if analysis_game.get("game_number") == game_number:
-                    matching_analysis = analysis_game
+                if (
+                    isinstance(candidate, dict)
+                    and candidate.get("game_number") == game_number
+                ):
+                    matching_analysis = candidate
                     break
 
             if matching_analysis is None:
 
-                results.append({
-                    "source": source,
-                    "source_file": path.name,
-                    "game_number": game_number,
-                    "status": "waiting_for_analysis",
-                    "reason": "No matching analysis game",
-                    "positions": 0
-                })
+                entry["status"] = "waiting_for_analysis"
+                entry["reason"] = "No matching analysis game found"
 
+                results.append(entry)
                 continue
 
-            valid, positions, reason = (
-                validate_analysis_game(
-                    matching_analysis,
-                    original_game
-                )
+            valid, positions, reason = self.validate_analysis_game(
+                matching_analysis,
+                original_game
             )
 
-            if valid:
-                status = "ready"
+            if not valid:
 
-            elif reason == "Analysis is incomplete":
-                status = "incomplete"
+                entry["status"] = "incomplete"
+                entry["reason"] = reason
 
-            else:
-                status = "invalid"
+                results.append(entry)
+                continue
 
-            results.append({
-                "source": source,
-                "source_file": path.name,
-                "game_number": game_number,
-                "status": status,
-                "reason": reason,
-                "positions": positions if valid else 0
-            })
+            entry["status"] = "ready"
+            entry["positions"] = len(positions)
+
+            results.append(entry)
 
         return results
 
@@ -397,83 +428,84 @@ class LearningDataManager:
 
     def scan(self):
 
-        self.report = {
-            "project": "Project Zero",
-            "manager_version": "0.1",
-            "summary": {
-                "total_games": 0,
+        all_games = []
+
+        for source in GAME_SOURCES:
+
+            source_folder = self.games_folder / source
+
+            source_results = []
+
+            for path in sorted(source_folder.glob("*.pgn")):
+
+                file_results = self.scan_game_file(
+                    source,
+                    path
+                )
+
+                source_results.extend(file_results)
+
+            all_games.extend(source_results)
+
+        summary = {
+            "total_games": len(all_games),
+            "ready_games": 0,
+            "waiting_for_analysis": 0,
+            "incomplete_games": 0,
+            "invalid_games": 0,
+            "ready_positions": 0
+        }
+
+        sources = {}
+
+        for source in GAME_SOURCES:
+
+            source_games = [
+                game for game in all_games
+                if game["source"] == source
+            ]
+
+            sources[source] = {
+                "total_games": len(source_games),
                 "ready_games": 0,
                 "waiting_for_analysis": 0,
                 "incomplete_games": 0,
-                "invalid_games": 0,
-                "ready_positions": 0
-            },
-            "sources": {},
-            "games": []
-        }
-
-        for source, folder in GAME_FOLDERS.items():
-
-            source_results = {
-                "total": 0,
-                "ready": 0,
-                "waiting_for_analysis": 0,
-                "incomplete": 0,
-                "invalid": 0
+                "invalid_games": 0
             }
 
-            if folder.exists():
+            for game in source_games:
 
-                pgn_files = sorted(
-                    folder.glob("*.pgn")
-                )
+                status = game["status"]
 
-                for path in pgn_files:
+                if status == "ready":
 
-                    results = self.scan_game_file(
-                        source,
-                        path
-                    )
+                    summary["ready_games"] += 1
+                    summary["ready_positions"] += game["positions"]
 
-                    for result in results:
+                    sources[source]["ready_games"] += 1
 
-                        self.report["games"].append(result)
+                elif status == "waiting_for_analysis":
 
-                        status = result["status"]
+                    summary["waiting_for_analysis"] += 1
+                    sources[source]["waiting_for_analysis"] += 1
 
-                        source_results["total"] += 1
-                        self.report["summary"]["total_games"] += 1
+                elif status == "incomplete":
 
-                        if status == "ready":
-                            source_results["ready"] += 1
-                            self.report["summary"]["ready_games"] += 1
+                    summary["incomplete_games"] += 1
+                    sources[source]["incomplete_games"] += 1
 
-                            self.report["summary"]["ready_positions"] += (
-                                result["positions"]
-                            )
+                elif status == "invalid":
 
-                        elif status == "waiting_for_analysis":
-                            source_results["waiting_for_analysis"] += 1
+                    summary["invalid_games"] += 1
+                    sources[source]["invalid_games"] += 1
 
-                            self.report["summary"][
-                                "waiting_for_analysis"
-                            ] += 1
-
-                        elif status == "incomplete":
-                            source_results["incomplete"] += 1
-
-                            self.report["summary"][
-                                "incomplete_games"
-                            ] += 1
-
-                        else:
-                            source_results["invalid"] += 1
-
-                            self.report["summary"][
-                                "invalid_games"
-                            ] += 1
-
-            self.report["sources"][source] = source_results
+        self.report = {
+            "project": "Project Zero",
+            "manager_version": "0.2",
+            "summary": summary,
+            "sources": sources,
+            "games": all_games
+        }
 
         self.save_report()
 
@@ -485,25 +517,41 @@ class LearningDataManager:
 
     def save_report(self):
 
-        REPORT_FILE.parent.mkdir(
+        if self.report is None:
+            return False
+
+        self.report_file.parent.mkdir(
             parents=True,
             exist_ok=True
         )
 
-        temporary_file = REPORT_FILE.with_suffix(".tmp")
+        temporary_file = self.report_file.with_suffix(".tmp")
 
-        with temporary_file.open(
-            "w",
-            encoding="utf-8"
-        ) as file:
+        try:
 
-            json.dump(
-                self.report,
-                file,
-                indent=4
-            )
+            with temporary_file.open(
+                "w",
+                encoding="utf-8"
+            ) as file:
 
-        temporary_file.replace(REPORT_FILE)
+                json.dump(
+                    self.report,
+                    file,
+                    indent=4
+                )
+
+            temporary_file.replace(self.report_file)
+
+            return True
+
+        except OSError:
+
+            try:
+                temporary_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            return False
 
     # -----------------------------------------------------
     # DISPLAY REPORT
@@ -511,65 +559,71 @@ class LearningDataManager:
 
     def display_report(self):
 
+        if self.report is None:
+            self.scan()
+
         summary = self.report["summary"]
 
-        print("\nProject Zero - Learning Data Report")
-        print("-----------------------------------")
+        print()
+        print("=" * 50)
+        print("PROJECT ZERO - LEARNING DATA REPORT")
+        print("=" * 50)
 
-        print("Total games:", summary["total_games"])
-        print("Ready games:", summary["ready_games"])
-
+        print(f"Total games: {summary['total_games']}")
+        print(f"Ready games: {summary['ready_games']}")
         print(
-            "Waiting for analysis:",
-            summary["waiting_for_analysis"]
+            "Waiting for analysis: "
+            f"{summary['waiting_for_analysis']}"
         )
+        print(f"Incomplete games: {summary['incomplete_games']}")
+        print(f"Invalid games: {summary['invalid_games']}")
+        print(f"Ready positions: {summary['ready_positions']}")
 
-        print(
-            "Incomplete games:",
-            summary["incomplete_games"]
-        )
+        print()
+        print("SOURCE BREAKDOWN")
 
-        print(
-            "Invalid games:",
-            summary["invalid_games"]
-        )
+        for source, data in self.report["sources"].items():
 
-        print(
-            "Ready training positions:",
-            summary["ready_positions"]
-        )
+            print()
+            print(source.upper())
 
-        print("\nGames by source:")
+            for key, value in data.items():
+                print(f"  {key.replace('_', ' ').title()}: {value}")
 
-        for source, counts in self.report["sources"].items():
+        print()
+        print(f"Report saved to: {self.report_file}")
+        print("=" * 50)
 
-            print(f"\n{source.title()}:")
+    # -----------------------------------------------------
+    # GET READY GAMES
+    # -----------------------------------------------------
 
-            print("  Total:", counts["total"])
-            print("  Ready:", counts["ready"])
-            print(
-                "  Waiting:",
-                counts["waiting_for_analysis"]
-            )
-            print("  Incomplete:", counts["incomplete"])
-            print("  Invalid:", counts["invalid"])
+    def get_ready_games(self):
 
-        print("\nGame details:")
+        if self.report is None:
+            self.scan()
 
-        for game in self.report["games"]:
+        return [
+            game for game in self.report["games"]
+            if game["status"] == "ready"
+        ]
 
-            print(
-                f"  [{game['status']}] "
-                f"{game['source']}/"
-                f"{game['source_file']} "
-                f"(Game {game['game_number']})"
-            )
 
-            if game["reason"] != "Ready":
-                print("    Reason:", game["reason"])
+# ---------------------------------------------------------
+# SHARED INSTANCE
+# ---------------------------------------------------------
 
-        print("\nReport saved to:")
-        print(REPORT_FILE)
+_manager = None
+
+
+def get_learning_data_manager():
+
+    global _manager
+
+    if _manager is None:
+        _manager = LearningDataManager()
+
+    return _manager
 
 
 # ---------------------------------------------------------
@@ -578,41 +632,28 @@ class LearningDataManager:
 
 def main():
 
+    import argparse
+
     parser = argparse.ArgumentParser(
-        description="Manage Project Zero learning data."
+        description="Project Zero Learning Data Manager"
     )
 
     parser.add_argument(
         "command",
-        nargs="?",
-        choices=["scan", "status"],
-        default="scan",
-        help="Scan learning data or display its status."
+        choices=("scan", "status"),
+        help="Command to run"
     )
 
     args = parser.parse_args()
 
-    manager = LearningDataManager()
+    manager = get_learning_data_manager()
 
-    if args.command == "status" and REPORT_FILE.exists():
+    if args.command == "scan":
 
-        try:
-            with REPORT_FILE.open(
-                "r",
-                encoding="utf-8"
-            ) as file:
+        manager.scan()
+        manager.display_report()
 
-                manager.report = json.load(file)
-
-            manager.display_report()
-
-        except (OSError, json.JSONDecodeError):
-            print("Could not read the saved report.")
-            print("Run a fresh scan.")
-
-    else:
-
-        print("Scanning Project Zero learning data...")
+    elif args.command == "status":
 
         manager.scan()
         manager.display_report()
