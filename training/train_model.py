@@ -1,7 +1,7 @@
 
 """
 Project Zero - Neural Network Training
-Version: 0.3
+Version: 0.4
 
 Trains Project Zero using its prepared chess dataset.
 
@@ -12,6 +12,7 @@ Outputs:
     models/candidate/project_zero_candidate.pt
     training/checkpoints/latest_checkpoint.pt
     training/checkpoints/training_history.json
+    training/checkpoints/training_runs.json
 
 Features:
 - Automatic dataset validation before training
@@ -21,6 +22,11 @@ Features:
 - Automatic best-candidate saving
 - Gradient clipping
 - Training history tracking
+- Individual training-run tracking
+- Unique run IDs
+- Run start and completion timestamps
+- Epoch-by-epoch run records
+- Completed and interrupted run statuses
 - CPU and CUDA support
 - Candidate model metadata
 """
@@ -38,6 +44,7 @@ from torch.utils.data import TensorDataset, DataLoader, random_split
 
 from model import create_model
 from validate_dataset import DatasetValidator
+from run_tracker import get_training_run_tracker
 
 
 # ---------------------------------------------------------
@@ -74,11 +81,7 @@ POLICY_SIZE = 64 * 64 * 5
 # ---------------------------------------------------------
 
 def validate_dataset_before_training():
-    """
-    Run the dedicated dataset validator.
-
-    Training is stopped if any validation errors are found.
-    """
+    """Validate the dataset before training is allowed."""
 
     print("\nRunning dataset validation...")
 
@@ -288,7 +291,7 @@ def calculate_validation_loss(
 # ---------------------------------------------------------
 
 def save_history(history):
-    """Save training history as a readable JSON file."""
+    """Save the existing epoch-by-epoch training history."""
 
     with HISTORY_FILE.open(
         "w",
@@ -324,7 +327,7 @@ def save_checkpoint(
             "best_validation_loss": best_loss,
             "history": history,
             "dataset_size": dataset_size,
-            "training_script_version": "0.3",
+            "training_script_version": "0.4",
         },
         CHECKPOINT_FILE
     )
@@ -354,10 +357,32 @@ def save_candidate(
             "training_settings": training_settings,
             "training_source": "Project Zero analysis dataset",
             "model_version": "0.2",
-            "training_script_version": "0.3",
+            "training_script_version": "0.4",
         },
         CANDIDATE_FILE
     )
+
+
+# ---------------------------------------------------------
+# MARK RUN INTERRUPTED
+# ---------------------------------------------------------
+
+def mark_run_interrupted(tracker, reason):
+    """Safely mark the active run as interrupted."""
+
+    try:
+
+        tracker.interrupt_run(reason)
+
+        print("\nTraining run marked as interrupted.")
+
+    except Exception as error:
+
+        print(
+            "\nWARNING: Could not save interrupted "
+            "training status:",
+            error
+        )
 
 
 # ---------------------------------------------------------
@@ -378,13 +403,19 @@ def train_model(
     When resuming, epochs means the desired final epoch number.
     For example, resuming at epoch 5 with --epochs 10
     trains epochs 6 through 10.
+
+    Every training session receives its own run ID.
     """
 
-    # Validate the dataset before starting training.
+    # -----------------------------------------------------
+    # DATASET VALIDATION
+    # -----------------------------------------------------
 
     validate_dataset_before_training()
 
-    # Create output folders only after validation succeeds.
+    # -----------------------------------------------------
+    # OUTPUT FOLDERS
+    # -----------------------------------------------------
 
     CANDIDATE_FOLDER.mkdir(
         parents=True,
@@ -396,7 +427,9 @@ def train_model(
         exist_ok=True
     )
 
-    # Set reproducible random seeds.
+    # -----------------------------------------------------
+    # RANDOM SEEDS
+    # -----------------------------------------------------
 
     random.seed(42)
     np.random.seed(42)
@@ -405,7 +438,9 @@ def train_model(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(42)
 
-    # Select training device.
+    # -----------------------------------------------------
+    # DEVICE
+    # -----------------------------------------------------
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -414,13 +449,17 @@ def train_model(
     print("\nProject Zero training started.")
     print("Training device:", device)
 
-    # Load the validated dataset.
+    # -----------------------------------------------------
+    # LOAD DATASET
+    # -----------------------------------------------------
 
     dataset = load_dataset()
 
     total_positions = len(dataset)
 
-    # Split into training and validation data.
+    # -----------------------------------------------------
+    # TRAINING AND VALIDATION SPLIT
+    # -----------------------------------------------------
 
     validation_count = max(
         1,
@@ -457,7 +496,9 @@ def train_model(
         num_workers=0
     )
 
-    # Create neural network.
+    # -----------------------------------------------------
+    # CREATE MODEL
+    # -----------------------------------------------------
 
     model = create_model().to(device)
 
@@ -556,127 +597,195 @@ def train_model(
         return
 
     # -----------------------------------------------------
+    # START TRAINING RUN TRACKER
+    # -----------------------------------------------------
+
+    tracker = get_training_run_tracker()
+
+    run_id = tracker.start_run(
+        planned_epochs=epochs - start_epoch + 1
+    )
+
+    # Add details about this particular training session.
+
+    tracker.current_run["starting_epoch"] = start_epoch
+    tracker.current_run["target_final_epoch"] = epochs
+    tracker.current_run["device"] = str(device)
+    tracker.current_run["dataset_size"] = total_positions
+    tracker.current_run["batch_size"] = batch_size
+    tracker.current_run["learning_rate"] = learning_rate
+
+    tracker.save_history()
+
+    print("\nTraining run ID:", run_id)
+
+    # -----------------------------------------------------
     # TRAINING LOOP
     # -----------------------------------------------------
 
-    for epoch in range(start_epoch, epochs + 1):
+    try:
 
-        model.train()
+        for epoch in range(start_epoch, epochs + 1):
 
-        total_loss = 0.0
-        total_positions_trained = 0
+            model.train()
 
-        for boards, policies, values in training_loader:
+            total_loss = 0.0
+            total_positions_trained = 0
 
-            boards = boards.to(device)
-            policies = policies.to(device)
-            values = values.to(device)
+            for boards, policies, values in training_loader:
 
-            optimizer.zero_grad()
+                boards = boards.to(device)
+                policies = policies.to(device)
+                values = values.to(device)
 
-            policy_output, value_output = model(boards)
+                optimizer.zero_grad()
 
-            policy_loss = policy_loss_function(
-                policy_output,
-                policies
+                policy_output, value_output = model(boards)
+
+                policy_loss = policy_loss_function(
+                    policy_output,
+                    policies
+                )
+
+                value_loss = value_loss_function(
+                    value_output,
+                    values
+                )
+
+                loss = policy_loss + value_loss
+
+                loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(),
+                    max_norm=1.0
+                )
+
+                optimizer.step()
+
+                batch_count = boards.size(0)
+
+                total_loss += loss.item() * batch_count
+                total_positions_trained += batch_count
+
+            training_loss = (
+                total_loss / total_positions_trained
             )
 
-            value_loss = value_loss_function(
-                value_output,
-                values
-            )
-
-            loss = policy_loss + value_loss
-
-            loss.backward()
-
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(),
-                max_norm=1.0
-            )
-
-            optimizer.step()
-
-            batch_count = boards.size(0)
-
-            total_loss += loss.item() * batch_count
-            total_positions_trained += batch_count
-
-        training_loss = (
-            total_loss / total_positions_trained
-        )
-
-        validation_loss = calculate_validation_loss(
-            model,
-            validation_loader,
-            policy_loss_function,
-            value_loss_function,
-            device
-        )
-
-        print(
-            f"\nEpoch {epoch}/{epochs}"
-        )
-
-        print(
-            f"Training loss: {training_loss:.4f}"
-        )
-
-        print(
-            f"Validation loss: {validation_loss:.4f}"
-        )
-
-        epoch_record = {
-            "epoch": epoch,
-            "training_loss": training_loss,
-            "validation_loss": validation_loss,
-        }
-
-        history.append(epoch_record)
-
-        # Save candidate when validation improves.
-
-        if validation_loss < best_validation_loss:
-
-            best_validation_loss = validation_loss
-
-            save_candidate(
+            validation_loss = calculate_validation_loss(
                 model,
-                validation_loss,
-                epoch,
-                total_positions,
-                training_settings
+                validation_loader,
+                policy_loss_function,
+                value_loss_function,
+                device
             )
 
-            print("New best candidate model saved!")
+            print(f"\nEpoch {epoch}/{epochs}")
 
-        # Save progress after every epoch.
+            print(
+                f"Training loss: {training_loss:.4f}"
+            )
 
-        save_checkpoint(
-            model,
-            optimizer,
-            epoch,
-            best_validation_loss,
-            history,
-            total_positions
+            print(
+                f"Validation loss: {validation_loss:.4f}"
+            )
+
+            epoch_record = {
+                "epoch": epoch,
+                "training_loss": training_loss,
+                "validation_loss": validation_loss,
+            }
+
+            history.append(epoch_record)
+
+            # ---------------------------------------------
+            # SAVE BEST CANDIDATE
+            # ---------------------------------------------
+
+            if validation_loss < best_validation_loss:
+
+                best_validation_loss = validation_loss
+
+                save_candidate(
+                    model,
+                    validation_loss,
+                    epoch,
+                    total_positions,
+                    training_settings
+                )
+
+                print("New best candidate model saved!")
+
+            # ---------------------------------------------
+            # SAVE CHECKPOINT AND EXISTING HISTORY
+            # ---------------------------------------------
+
+            save_checkpoint(
+                model,
+                optimizer,
+                epoch,
+                best_validation_loss,
+                history,
+                total_positions
+            )
+
+            save_history(history)
+
+            # ---------------------------------------------
+            # RECORD TRAINING RUN
+            # ---------------------------------------------
+
+            tracker.record_epoch(
+                epoch=epoch,
+                training_loss=training_loss,
+                validation_loss=validation_loss
+            )
+
+            print("Training run progress saved.")
+
+        # -------------------------------------------------
+        # COMPLETE TRAINING RUN
+        # -------------------------------------------------
+
+        tracker.complete_run()
+
+        print("\nTraining finished!")
+
+        print(
+            "Best validation loss:",
+            best_validation_loss
         )
 
-        save_history(history)
+        print("Training run ID:", run_id)
 
-    # -----------------------------------------------------
-    # TRAINING COMPLETE
-    # -----------------------------------------------------
+        print("Candidate model:", CANDIDATE_FILE)
+        print("Checkpoint:", CHECKPOINT_FILE)
+        print("Training history:", HISTORY_FILE)
 
-    print("\nTraining finished!")
+        print(
+            "Training run history:",
+            tracker.history_path
+        )
 
-    print(
-        "Best validation loss:",
-        best_validation_loss
-    )
+    except KeyboardInterrupt:
 
-    print("Candidate model:", CANDIDATE_FILE)
-    print("Checkpoint:", CHECKPOINT_FILE)
-    print("Training history:", HISTORY_FILE)
+        mark_run_interrupted(
+            tracker,
+            "Training was stopped by the user."
+        )
+
+        print("\nTraining stopped.")
+
+        raise
+
+    except Exception as error:
+
+        mark_run_interrupted(
+            tracker,
+            f"{type(error).__name__}: {error}"
+        )
+
+        raise
 
 
 # ---------------------------------------------------------
